@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">당근 전국검색</string>
+
+    <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+        <item name="colorPrimary">#FF7E36</item>
+        <item name="colorPrimaryDark">#E8590C</item>
+        <item name="colorAccent">#E8590C</item>
+    </style>
+
+    <style name="ChipButton" parent="Widget.AppCompat.Button.Small">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginEnd">6dp</item>
+        <item name="android:textSize">13sp</item>
+    </style>
+
+    <color name="ic_bg">#FF7E36</color>
+</resources>

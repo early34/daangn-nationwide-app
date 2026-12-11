@@ -1,0 +1,434 @@
+package kr.daangnsearch
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.RadioButton
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
+import androidx.recyclerview.widget.DividerItemDecoration
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var etKeyword: EditText
+    private lateinit var btnSearch: Button
+    private lateinit var rbFull: RadioButton
+    private lateinit var btnRegion: Button
+    private lateinit var btnSort: Button
+    private lateinit var tvEstimate: TextView
+    private lateinit var tvStatus: TextView
+    private lateinit var tvLog: TextView
+    private lateinit var pbar: ProgressBar
+    private val adapter = ResultAdapter()
+
+    private val main = Handler(Looper.getMainLooper())
+    private val store = LinkedHashMap<String, Item>()
+    private var search: NationwideSearch? = null
+    private var startedAt = 0L
+    private var etaText = ""
+    private var dirty = false
+
+    // 지역 선택 (비어 있으면 전부)
+    private val selSido = LinkedHashSet<String>()
+    private val selSgg = LinkedHashSet<Pair<String, String>>()
+
+    // 필터/설정
+    private var minPrice: Long? = null
+    private var maxPrice: Long? = null
+    private var onSaleOnly = true
+    private var includeInstant = true
+    private var titleOnly = false
+    private var exclude = ""
+    private var workers = 3
+    private var delayMs = 500L
+    private var sortMode = 0      // 0 최신순, 1 낮은 가격순, 2 높은 가격순
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        Regions.load(this)
+        selSido.addAll(Regions.sidoOrder)
+        loadPrefs()
+
+        etKeyword = findViewById(R.id.etKeyword)
+        btnSearch = findViewById(R.id.btnSearch)
+        rbFull = findViewById(R.id.rbFull)
+        btnRegion = findViewById(R.id.btnRegion)
+        btnSort = findViewById(R.id.btnSort)
+        tvEstimate = findViewById(R.id.tvEstimate)
+        tvStatus = findViewById(R.id.tvStatus)
+        tvLog = findViewById(R.id.tvLog)
+        pbar = findViewById(R.id.pbar)
+
+        val rv = findViewById<RecyclerView>(R.id.rvResults)
+        rv.layoutManager = LinearLayoutManager(this)
+        rv.addItemDecoration(DividerItemDecoration(this, DividerItemDecoration.VERTICAL))
+        rv.adapter = adapter
+        adapter.onClick = { openUrl(it.url) }
+        adapter.onLongClick = { showDetail(it) }
+
+        btnSearch.setOnClickListener { if (search == null) startSearch() else stopSearch() }
+        etKeyword.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) { if (search == null) startSearch(); true } else false
+        }
+        findViewById<RadioButton>(R.id.rbQuick).setOnCheckedChangeListener { _, _ -> updateEstimate() }
+        rbFull.setOnCheckedChangeListener { _, _ -> updateEstimate() }
+        btnRegion.setOnClickListener { showSidoDialog() }
+        findViewById<Button>(R.id.btnFilter).setOnClickListener { showFilterDialog() }
+        btnSort.setOnClickListener {
+            sortMode = (sortMode + 1) % 3
+            btnSort.text = arrayOf("최신순", "낮은 가격순", "높은 가격순")[sortMode]
+            refresh()
+        }
+        findViewById<Button>(R.id.btnShare).setOnClickListener { shareCsv() }
+
+        tvStatus.text = "검색어를 입력하고 [검색]을 누르세요. 결과를 누르면 당근 페이지가 열리고, 길게 누르면 내용을 볼 수 있어요."
+        updateRegionButton()
+        updateEstimate()
+    }
+
+    override fun onDestroy() {
+        search?.stop()
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------ 검색
+    private fun selectedRegions(): List<Region> {
+        val pool = if (rbFull.isChecked) Regions.full else Regions.quick
+        return pool.filter { it.sido in selSido && (selSgg.isEmpty() || (it.sido to it.sgg) in selSgg) }
+    }
+
+    private fun startSearch() {
+        val kw = etKeyword.text.toString().trim()
+        if (kw.isEmpty()) { toast("검색어를 입력해 주세요."); return }
+        val regions = selectedRegions()
+        if (regions.isEmpty()) { toast("검색할 지역을 골라 주세요."); return }
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(etKeyword.windowToken, 0)
+
+        store.clear()
+        etaText = ""
+        refresh()
+        pbar.max = regions.size
+        pbar.progress = 0
+        startedAt = System.currentTimeMillis()
+        btnSearch.text = "중지"
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        tvLog.text = "'$kw' 검색 시작: ${"%,d".format(regions.size)}개 지역"
+
+        val s = NationwideSearch(kw, regions, workers, delayMs, object : SearchListener {
+            override fun onItems(items: List<Item>) = main.post {
+                for (it in items) if (it.key.isNotEmpty() && !store.containsKey(it.key)) { store[it.key] = it; dirty = true }
+            }.let { }
+
+            override fun onLog(msg: String) = main.post { tvLog.text = msg }.let { }
+
+            override fun onProgress(done: Int, total: Int) = main.post {
+                pbar.progress = done
+                val el = System.currentTimeMillis() - startedAt
+                val left = total - done
+                etaText = if (done >= 3 && left > 0) {
+                    val eta = el / 1000.0 / done * left
+                    " · 진행 ${"%,d".format(done)}/${"%,d".format(total)} · 남은 시간 약 " +
+                            (if (eta >= 90) "${(eta / 60).toInt()}분" else "${eta.toInt()}초")
+                } else " · 진행 ${"%,d".format(done)}/${"%,d".format(total)}"
+                dirty = true
+            }.let { }
+
+            override fun onFinished(stopped: Boolean) = main.post {
+                search = null
+                etaText = ""
+                btnSearch.text = "검색"
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val took = (System.currentTimeMillis() - startedAt) / 1000
+                tvLog.text = (if (stopped) "중지됨" else "완료") + " · ${took}초 · 수집 ${"%,d".format(store.size)}건"
+                refresh()
+            }.let { }
+        })
+        search = s
+        s.start()
+        main.post(ticker)
+    }
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (dirty) { dirty = false; refresh() }
+            if (search != null) main.postDelayed(this, 600)
+        }
+    }
+
+    private fun stopSearch() {
+        search?.stop()
+        tvLog.text = "중지 요청… 진행 중인 지역까지만 마치고 멈춰요."
+    }
+
+    // ------------------------------------------------------------------ 목록
+    private fun filtered(): List<Item> {
+        val tokens = etKeyword.text.toString().lowercase().split(" ").filter { it.isNotBlank() }
+        val ex = exclude.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val out = store.values.filter { it ->
+            if (it.instant && !includeInstant) return@filter false
+            if (!it.instant && it.sido !in selSido) return@filter false
+            if (onSaleOnly && it.status != "판매중" && it.status.isNotEmpty()) return@filter false
+            val p = it.price
+            if (minPrice != null && (p == null || p < minPrice!!)) return@filter false
+            if (maxPrice != null && (p == null || p > maxPrice!!)) return@filter false
+            val t = it.title.lowercase()
+            if (titleOnly && !tokens.all { k -> t.contains(k) }) return@filter false
+            if (ex.any { w -> t.contains(w) }) return@filter false
+            true
+        }
+        return when (sortMode) {
+            1 -> out.sortedBy { it.price ?: Long.MAX_VALUE }
+            2 -> out.sortedByDescending { it.price ?: -1L }
+            else -> out.sortedByDescending { it.time }
+        }
+    }
+
+    private fun refresh() {
+        val items = filtered()
+        adapter.submit(items)
+        val local = items.count { !it.instant }
+        tvStatus.text = "표시 ${"%,d".format(items.size)}건 (직거래 ${"%,d".format(local)} · 바로구매 " +
+                "${"%,d".format(items.size - local)}) / 수집 ${"%,d".format(store.size)}건$etaText"
+    }
+
+    // ------------------------------------------------------------------ 지역 선택
+    private fun updateRegionButton() {
+        val all = selSido.size == Regions.sidoOrder.size && selSgg.isEmpty()
+        btnRegion.text = when {
+            all -> "지역: 전국"
+            selSgg.isNotEmpty() -> "지역: 시·군·구 ${selSgg.size}곳"
+            else -> "지역: " + (if (selSido.size <= 3) selSido.joinToString(",") else "시·도 ${selSido.size}곳")
+        }
+    }
+
+    private fun showSidoDialog() {
+        val sidos: Array<CharSequence> = Regions.sidoOrder.map { it as CharSequence }.toTypedArray()
+        val checked = BooleanArray(sidos.size) { sidos[it].toString() in selSido }
+        fun applySel() {
+            selSido.clear()
+            sidos.forEachIndexed { i, s -> if (checked[i]) selSido.add(s.toString()) }
+            selSgg.retainAll { it.first in selSido }
+            updateRegionButton(); updateEstimate(); refresh()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("시·도 선택")
+            .setMultiChoiceItems(sidos, checked) { _, i, b -> checked[i] = b }
+            .setPositiveButton("확인") { _, _ -> applySel() }
+            .setNeutralButton("전국") { _, _ -> checked.fill(true); selSgg.clear(); applySel() }
+            .setNegativeButton("시·군·구 고르기") { _, _ ->
+                applySel()
+                if (selSido.isEmpty()) toast("시·도를 먼저 골라 주세요.") else showSggDialog()
+            }
+            .show()
+    }
+
+    private fun showSggDialog() {
+        val list = Regions.sggOrder.filter { it.first in selSido }
+        val labels: Array<CharSequence> = list.map { "${it.first} ${it.second}" as CharSequence }.toTypedArray()
+        val checked = BooleanArray(list.size) { list[it] in selSgg }
+        AlertDialog.Builder(this)
+            .setTitle("시·군·구 선택 (안 고르면 전부)")
+            .setMultiChoiceItems(labels, checked) { _, i, b -> checked[i] = b }
+            .setPositiveButton("확인") { _, _ ->
+                selSgg.clear()
+                list.forEachIndexed { i, p -> if (checked[i]) selSgg.add(p) }
+                updateRegionButton(); updateEstimate(); refresh()
+            }
+            .setNeutralButton("전부") { _, _ ->
+                selSgg.clear(); updateRegionButton(); updateEstimate(); refresh()
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    private fun updateEstimate() {
+        val n = selectedRegions().size
+        val sec = n * (2.4 * delayMs / 1000.0 + 1.3) / workers
+        var t = "${"%,d".format(n)}곳 검색 · 예상 " + if (sec >= 90) "${(sec / 60).toInt()}분" else "${sec.toInt()}초"
+        if (n > 1000) t += " (오래 걸려요. 지역을 줄이면 빨라져요)"
+        tvEstimate.text = t
+    }
+
+    // ------------------------------------------------------------------ 필터
+    private fun showFilterDialog() {
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad / 2, pad, 0) }
+        fun num(hint: String, v: String) = EditText(this).apply {
+            this.hint = hint; inputType = InputType.TYPE_CLASS_NUMBER; setText(v)
+        }
+        val etMin = num("최저 가격 (원)", minPrice?.toString() ?: "")
+        val etMax = num("최고 가격 (원)", maxPrice?.toString() ?: "")
+        val cbSale = CheckBox(this).apply { text = "판매중만"; isChecked = onSaleOnly }
+        val cbInstant = CheckBox(this).apply { text = "바로구매(전국 택배) 포함"; isChecked = includeInstant }
+        val cbTitle = CheckBox(this).apply { text = "제목에 검색어 포함만"; isChecked = titleOnly }
+        val etEx = EditText(this).apply { hint = "제외어 (쉼표로 구분, 예: 케이스,충전기)"; setText(exclude) }
+        val tvAdv = TextView(this).apply { text = "\n고급 설정"; textSize = 13f }
+        val etWorkers = num("동시 검색 수 (1~4)", workers.toString())
+        val etDelay = EditText(this).apply {
+            hint = "요청 간격 (초, 0.3 이상)"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText((delayMs / 1000.0).toString())
+        }
+        listOf(etMin, etMax, cbSale, cbInstant, cbTitle, etEx, tvAdv, etWorkers, etDelay).forEach { box.addView(it) }
+        val scroll = android.widget.ScrollView(this).apply { addView(box) }
+
+        AlertDialog.Builder(this)
+            .setTitle("필터")
+            .setView(scroll)
+            .setPositiveButton("적용") { _, _ ->
+                minPrice = etMin.text.toString().replace(",", "").toLongOrNull()
+                maxPrice = etMax.text.toString().replace(",", "").toLongOrNull()
+                onSaleOnly = cbSale.isChecked
+                includeInstant = cbInstant.isChecked
+                titleOnly = cbTitle.isChecked
+                exclude = etEx.text.toString()
+                workers = (etWorkers.text.toString().toIntOrNull() ?: 3).coerceIn(1, 4)
+                delayMs = ((etDelay.text.toString().toDoubleOrNull() ?: 0.5).coerceIn(0.3, 5.0) * 1000).toLong()
+                savePrefs(); updateEstimate(); refresh()
+            }
+            .setNeutralButton("초기화") { _, _ ->
+                minPrice = null; maxPrice = null; onSaleOnly = true; includeInstant = true
+                titleOnly = false; exclude = ""; workers = 3; delayMs = 500
+                savePrefs(); updateEstimate(); refresh()
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    private fun loadPrefs() {
+        val p = getSharedPreferences("settings", MODE_PRIVATE)
+        onSaleOnly = p.getBoolean("onSale", true)
+        includeInstant = p.getBoolean("instant", true)
+        titleOnly = p.getBoolean("titleOnly", false)
+        exclude = p.getString("exclude", "") ?: ""
+        workers = p.getInt("workers", 3)
+        delayMs = p.getLong("delay", 500)
+    }
+
+    private fun savePrefs() {
+        getSharedPreferences("settings", MODE_PRIVATE).edit()
+            .putBoolean("onSale", onSaleOnly).putBoolean("instant", includeInstant)
+            .putBoolean("titleOnly", titleOnly).putString("exclude", exclude)
+            .putInt("workers", workers).putLong("delay", delayMs).apply()
+    }
+
+    // ------------------------------------------------------------------ 기타
+    private fun openUrl(url: String) {
+        try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (e: Exception) { toast("열 수 있는 앱이 없어요.") }
+    }
+
+    private fun showDetail(it: Item) {
+        AlertDialog.Builder(this)
+            .setTitle(it.title)
+            .setMessage("${priceText(it.price)} · ${it.dong} · ${it.status}\n${it.area}\n\n${it.content}")
+            .setPositiveButton("당근에서 열기") { _, _ -> openUrl(it.url) }
+            .setNegativeButton("닫기", null)
+            .show()
+    }
+
+    private fun shareCsv() {
+        val items = filtered()
+        if (items.isEmpty()) { toast("공유할 결과가 없어요."); return }
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.KOREA)
+        fun q(s: String) = "\"" + s.replace("\"", "\"\"") + "\""
+        val sb = StringBuilder("﻿제목,가격,동네,검색 기준 지역,등록/끌올,상태,구분,링크\n")
+        for (i in items) {
+            sb.append(listOf(q(i.title), i.price?.toString() ?: "", q(i.dong), q(i.area),
+                if (i.time > 0) fmt.format(Date(i.time)) else "", i.status,
+                if (i.instant) "바로구매" else "직거래", i.url).joinToString(",")).append('\n')
+        }
+        val dir = File(cacheDir, "exports").apply { mkdirs() }
+        val kw = etKeyword.text.toString().trim().ifEmpty { "검색" }.replace(Regex("[^\\p{L}\\p{N} _-]"), "")
+        val f = File(dir, "당근_${kw}_${SimpleDateFormat("yyyyMMdd_HHmm", Locale.KOREA).format(Date())}.csv")
+        f.writeText(sb.toString(), Charsets.UTF_8)
+        val uri = FileProvider.getUriForFile(this, "$packageName.files", f)
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/csv"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(send, "검색 결과 공유"))
+    }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+}
+
+fun priceText(p: Long?): String = when (p) {
+    null -> "-"
+    0L -> "나눔"
+    else -> "%,d원".format(p)
+}
+
+fun agoText(t: Long): String {
+    if (t <= 0) return ""
+    val sec = (System.currentTimeMillis() - t) / 1000
+    return when {
+        sec < 60 -> "방금"
+        sec < 3600 -> "${sec / 60}분 전"
+        sec < 86400 -> "${sec / 3600}시간 전"
+        sec < 86400L * 30 -> "${sec / 86400}일 전"
+        else -> SimpleDateFormat("yyyy-MM-dd", Locale.KOREA).format(Date(t))
+    }
+}
+
+class ResultAdapter : RecyclerView.Adapter<ResultAdapter.VH>() {
+    private var items: List<Item> = emptyList()
+    var onClick: (Item) -> Unit = {}
+    var onLongClick: (Item) -> Unit = {}
+
+    class VH(v: View) : RecyclerView.ViewHolder(v) {
+        val title: TextView = v.findViewById(R.id.tvTitle)
+        val price: TextView = v.findViewById(R.id.tvPrice)
+        val badge: TextView = v.findViewById(R.id.tvBadge)
+        val meta: TextView = v.findViewById(R.id.tvMeta)
+    }
+
+    @android.annotation.SuppressLint("NotifyDataSetChanged")
+    fun submit(list: List<Item>) {
+        items = list
+        notifyDataSetChanged()
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
+        VH(LayoutInflater.from(parent.context).inflate(R.layout.item_result, parent, false))
+
+    override fun getItemCount() = items.size
+
+    override fun onBindViewHolder(h: VH, pos: Int) {
+        val it = items[pos]
+        h.title.text = it.title
+        h.price.text = priceText(it.price)
+        h.badge.visibility = if (it.instant) View.VISIBLE else View.GONE
+        val parts = mutableListOf(it.dong)
+        if (!it.instant) parts.add(it.area)
+        agoText(it.time).takeIf { s -> s.isNotEmpty() }?.let { s -> parts.add(s) }
+        if (it.status != "판매중") parts.add(it.status)
+        h.meta.text = parts.filter { s -> s.isNotEmpty() }.joinToString(" · ")
+        h.itemView.setOnClickListener { _ -> onClick(it) }
+        h.itemView.setOnLongClickListener { _ -> onLongClick(it); true }
+    }
+}
