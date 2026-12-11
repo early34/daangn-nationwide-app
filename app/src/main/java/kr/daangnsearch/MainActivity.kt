@@ -56,6 +56,12 @@ class MainActivity : AppCompatActivity() {
     private var startedAt = 0L
     private var lastSkipped = 0
     private var etaText = ""
+    private var baseStatus = ""
+    // 남은 시간 계산: 최근 진행 기록 (시각, 완료 수)
+    private val progressLog = ArrayDeque<Pair<Long, Int>>()
+    private var progDone = 0
+    private var progTotal = 0
+    private var etaDeadline = 0L      // 예상 종료 시각 (0 = 아직 모름)
     private var dirty = false
 
     // 지역 선택 (비어 있으면 전부)
@@ -176,6 +182,8 @@ class MainActivity : AppCompatActivity() {
         currentMeta = SavedMeta(now.toString(), kw, if (rbFull.isChecked) "full" else "quick",
             regionLabel(), now, 0, false)
         lastAutoSave = now
+        progressLog.clear(); progDone = 0; progTotal = regions.size; etaDeadline = 0L
+        progressLog.addLast(now to 0)
         pbar.max = regions.size
         pbar.progress = 0
         startedAt = System.currentTimeMillis()
@@ -192,14 +200,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onProgress(done: Int, total: Int) = main.post {
                 pbar.progress = done
-                val el = System.currentTimeMillis() - startedAt
-                val left = total - done
-                etaText = if (done >= 3 && left > 0) {
-                    val eta = el / 1000.0 / done * left
-                    " · 진행 ${"%,d".format(done)}/${"%,d".format(total)} · 남은 시간 약 " +
-                            (if (eta >= 90) "${(eta / 60).toInt()}분" else "${eta.toInt()}초")
-                } else " · 진행 ${"%,d".format(done)}/${"%,d".format(total)}"
-                dirty = true
+                onProgressTick(done, total)
             }.let { }
 
             override fun onFinished(stopped: Boolean) = main.post {
@@ -211,6 +212,8 @@ class MainActivity : AppCompatActivity() {
                 val took = (System.currentTimeMillis() - startedAt) / 1000
                 val sk = search?.skippedCount ?: lastSkipped
                 saveCurrent(complete = !stopped)
+                learnSpeed((System.currentTimeMillis() - startedAt) / 1000.0, progDone - lastSkipped)
+                etaDeadline = 0L
                 tvLog.text = (if (stopped) "중지됨" else "완료") + " · 저장됨 · " +
                         (if (took >= 90) "${took / 60}분 ${took % 60}초" else "${took}초") +
                         " · 수집 ${"%,d".format(store.size)}건" + (if (sk > 0) " · 겹치는 동네 ${"%,d".format(sk)}곳 건너뜀" else "")
@@ -224,7 +227,7 @@ class MainActivity : AppCompatActivity() {
 
     private val ticker = object : Runnable {
         override fun run() {
-            if (dirty) { dirty = false; refresh() }
+            if (dirty) { dirty = false; refresh() } else if (search != null) updateEtaText()
             if (search != null && System.currentTimeMillis() - lastAutoSave > 20_000) saveCurrent(complete = false)
             if (search != null) main.postDelayed(this, 600)
         }
@@ -286,8 +289,9 @@ class MainActivity : AppCompatActivity() {
         val items = filtered()
         adapter.submit(items)
         val local = items.count { !it.instant }
-        tvStatus.text = "표시 ${"%,d".format(items.size)}건 (직거래 ${"%,d".format(local)} · 바로구매 " +
-                "${"%,d".format(items.size - local)}) / 수집 ${"%,d".format(store.size)}건$etaText"
+        baseStatus = "표시 ${"%,d".format(items.size)}건 (직거래 ${"%,d".format(local)} · 바로구매 " +
+                "${"%,d".format(items.size - local)}) / 수집 ${"%,d".format(store.size)}건"
+        if (search != null) updateEtaText() else tvStatus.text = baseStatus + etaText
     }
 
     // ------------------------------------------------------------------ 지역 선택
@@ -366,12 +370,59 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    // ------------------------------------------------------------------ 남은 시간
+    /** 동네 하나에 걸리는 시간(초). 지난 검색에서 실제로 걸린 시간을 배워서 써요. */
+    private fun secPerRegion(): Double {
+        val overhead = getSharedPreferences("settings", MODE_PRIVATE).getFloat("overhead", 1.2f).toDouble()
+        return intervalMs / 1000.0 + overhead.coerceIn(0.3, 20.0)
+    }
+
+    /** 검색이 끝나면 실제 속도를 기억 (지역 간격을 뺀 나머지 = 요청 시간 + 제한 대기) */
+    private fun learnSpeed(elapsedSec: Double, searched: Int) {
+        if (searched < 10) return
+        val overhead = elapsedSec / searched - intervalMs / 1000.0
+        val p = getSharedPreferences("settings", MODE_PRIVATE)
+        val old = p.getFloat("overhead", -1f)
+        val v = if (old < 0) overhead else 0.6 * old + 0.4 * overhead
+        p.edit().putFloat("overhead", v.coerceIn(0.3, 20.0).toFloat()).apply()
+        updateEstimate()
+    }
+
+    private fun onProgressTick(done: Int, total: Int) {
+        val now = System.currentTimeMillis()
+        progDone = done; progTotal = total
+        progressLog.addLast(now to done)
+        while (progressLog.size > 21) progressLog.removeFirst()
+        val left = total - done
+        etaDeadline = if (left <= 0) 0L else {
+            val (t0, d0) = progressLog.first()
+            val rate = if (done - d0 >= 3 && now > t0) (done - d0) * 1000.0 / (now - t0) else 1.0 / secPerRegion()
+            now + (left / rate * 1000).toLong()
+        }
+        updateEtaText()
+    }
+
+    /** 1초마다 줄어드는 남은 시간 표시 */
+    private fun updateEtaText() {
+        val prog = " · 진행 ${"%,d".format(progDone)}/${"%,d".format(progTotal)}"
+        etaText = if (etaDeadline == 0L) prog else {
+            val sec = ((etaDeadline - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
+            prog + " · 남은 시간 " + when {
+                sec >= 3600 -> "약 ${sec / 3600}시간 ${(sec % 3600) / 60}분"
+                sec >= 90 -> "약 ${(sec + 30) / 60}분"
+                sec > 5 -> "약 ${sec}초"
+                else -> "곧 끝나요"
+            }
+        }
+        tvStatus.text = baseStatus + etaText
+    }
+
     private fun updateEstimate() {
         val n = selectedRegions().size
-        val per = intervalMs / 1000.0 + 0.3
+        val per = secPerRegion()
         fun fmt(x: Double) = when {
-            x >= 5400 -> "%.1f시간".format(x / 3600)
-            x >= 90 -> "${(x / 60).toInt()}분"
+            x >= 3600 -> "${(x / 3600).toInt()}시간 ${((x % 3600) / 60).toInt()}분"
+            x >= 90 -> "${((x + 30) / 60).toInt()}분"
             else -> "${x.toInt()}초"
         }
         var t = "${"%,d".format(n)}곳 검색 · 예상 "
