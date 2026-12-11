@@ -114,7 +114,6 @@ class MainActivity : AppCompatActivity() {
         tvStatus.text = "검색어를 입력하고 [검색]을 누르세요. 결과를 누르면 당근 페이지가 열리고, 길게 누르면 내용을 볼 수 있어요."
         updateRegionButton()
         updateEstimate()
-        openLatestSaved()
     }
 
     override fun onDestroy() {
@@ -370,14 +369,6 @@ class MainActivity : AppCompatActivity() {
         val meta = m.copy(savedAt = lastAutoSave, count = snapshot.size, complete = complete)
         currentMeta = meta
         saved.saveAsync(meta, snapshot)
-    }
-
-    private fun openLatestSaved() {
-        Thread {
-            val latest = saved.list().firstOrNull() ?: return@Thread
-            val items = try { saved.load(latest.id) } catch (e: Exception) { emptyList() }
-            main.post { if (search == null && store.isEmpty()) showSaved(latest, items) }
-        }.start()
     }
 
     private fun showSaved(meta: SavedMeta, items: List<Item>) {
