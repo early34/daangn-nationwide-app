@@ -56,7 +56,7 @@ class MainActivity : AppCompatActivity() {
     private var dirty = false
 
     // 지역 선택 (비어 있으면 전부)
-    private val selSido = LinkedHashSet<String>()
+    // 선택한 시·군·구 (시도, 시군구). 처음엔 전국 전체.
     private val selSgg = LinkedHashSet<Pair<String, String>>()
 
     // 필터/설정
@@ -75,7 +75,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         Regions.load(this)
         saved = SavedStore(this)
-        selSido.addAll(Regions.sidoOrder)
+        loadRegionSel()
         loadPrefs()
 
         etKeyword = findViewById(R.id.etKeyword)
@@ -101,7 +101,7 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<RadioButton>(R.id.rbQuick).setOnCheckedChangeListener { _, _ -> updateEstimate() }
         rbFull.setOnCheckedChangeListener { _, _ -> updateEstimate() }
-        btnRegion.setOnClickListener { showSidoDialog() }
+        btnRegion.setOnClickListener { showRegionDialog() }
         findViewById<Button>(R.id.btnFilter).setOnClickListener { showFilterDialog() }
         btnSort.setOnClickListener {
             sortMode = (sortMode + 1) % 3
@@ -124,7 +124,7 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ 검색
     private fun selectedRegions(): List<Region> {
         val pool = if (rbFull.isChecked) Regions.full else Regions.quick
-        return pool.filter { it.sido in selSido && (selSgg.isEmpty() || (it.sido to it.sgg) in selSgg) }
+        return pool.filter { (it.sido to it.sgg) in selSgg }
     }
 
     private fun startSearch() {
@@ -232,52 +232,134 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ 지역 선택
     private fun updateRegionButton() {
-        val all = selSido.size == Regions.sidoOrder.size && selSgg.isEmpty()
+        val all = Regions.sggOrder
+        val fullSidos = Regions.sidoOrder.filter { sd -> all.filter { it.first == sd }.all { it in selSgg } }
+        val partial = selSgg.filter { it.first !in fullSidos }
         btnRegion.text = when {
-            all -> "지역: 전국"
-            selSgg.isNotEmpty() -> "지역: 시·군·구 ${selSgg.size}곳"
-            else -> "지역: " + (if (selSido.size <= 3) selSido.joinToString(",") else "시·도 ${selSido.size}곳")
+            selSgg.isEmpty() -> "지역: 선택 안 함"
+            selSgg.size == all.size -> "지역: 전국"
+            partial.isEmpty() && fullSidos.size <= 3 -> "지역: " + fullSidos.joinToString(",")
+            fullSidos.isEmpty() && partial.size <= 2 -> "지역: " + partial.joinToString(",") { "${it.first} ${it.second}" }
+            else -> "지역: ${"%,d".format(selSgg.size)}개 시·군·구"
         }
     }
 
-    private fun showSidoDialog() {
-        val sidos: Array<CharSequence> = Regions.sidoOrder.map { it as CharSequence }.toTypedArray()
-        val checked = BooleanArray(sidos.size) { sidos[it].toString() in selSido }
-        fun applySel() {
-            selSido.clear()
-            sidos.forEachIndexed { i, s -> if (checked[i]) selSido.add(s.toString()) }
-            selSgg.retainAll { it.first in selSido }
-            updateRegionButton(); updateEstimate(); refresh()
+    private fun loadRegionSel() {
+        val saved = getSharedPreferences("settings", MODE_PRIVATE).getString("regionSel", null)
+        selSgg.clear()
+        if (saved == null) { selSgg.addAll(Regions.sggOrder); return }
+        val want = saved.split("\n").toSet()
+        Regions.sggOrder.filter { "${it.first}|${it.second}" in want }.forEach { selSgg.add(it) }
+    }
+
+    private fun saveRegionSel() {
+        getSharedPreferences("settings", MODE_PRIVATE).edit()
+            .putString("regionSel", selSgg.joinToString("\n") { "${it.first}|${it.second}" }).apply()
+    }
+
+    /** 시·도와 시·군·구를 한 화면에서 고르는 창. 시·도를 누르면 펼쳐지고, 체크하면 그 안의 시·군·구가 전부 선택돼요. */
+    private fun showRegionDialog() {
+        val dp = resources.displayMetrics.density
+        val pick = LinkedHashSet(selSgg)
+        val bySido = Regions.sidoOrder.associateWith { sd -> Regions.sggOrder.filter { it.first == sd } }
+        val expanded = HashSet<String>()
+
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val summary = TextView(this).apply {
+            textSize = 13f; setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (4 * dp).toInt())
         }
-        AlertDialog.Builder(this)
-            .setTitle("시·도 선택")
-            .setMultiChoiceItems(sidos, checked) { _, i, b -> checked[i] = b }
-            .setPositiveButton("확인") { _, _ -> applySel() }
-            .setNeutralButton("전국") { _, _ -> checked.fill(true); selSgg.clear(); applySel() }
-            .setNegativeButton("시·군·구 고르기") { _, _ ->
-                applySel()
-                if (selSido.isEmpty()) toast("시·도를 먼저 골라 주세요.") else showSggDialog()
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0) }
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(list)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.55).toInt())
+        }
+        root.addView(summary)
+        root.addView(scroll)
+
+        lateinit var render: () -> Unit
+        render = {
+            list.removeAllViews()
+            for (sd in Regions.sidoOrder) {
+                val sggs = bySido.getValue(sd)
+                val n = sggs.count { it in pick }
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL }
+                val cb = CheckBox(this).apply {
+                    text = sd
+                    textSize = 16f
+                    isChecked = n == sggs.size
+                    setOnClickListener {
+                        if (n == sggs.size) pick.removeAll(sggs.toSet()) else pick.addAll(sggs)
+                        render()
+                    }
+                }
+                val info = TextView(this).apply {
+                    text = (if (n in 1 until sggs.size) "  ${n}/${sggs.size}곳  " else "  ${sggs.size}곳  ") +
+                            (if (sd in expanded) "▲ 접기" else "▼ 시·군·구")
+                    textSize = 13f
+                    setTextColor(if (n in 1 until sggs.size) 0xFFE8590C.toInt() else 0xFF777777.toInt())
+                    gravity = android.view.Gravity.END
+                    setPadding(0, (10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt())
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        if (!expanded.add(sd)) expanded.remove(sd)
+                        render()
+                    }
+                }
+                row.addView(cb); row.addView(info)
+                list.addView(row)
+                if (sd in expanded) {
+                    var line: LinearLayout? = null
+                    sggs.forEachIndexed { i, p ->
+                        if (i % 2 == 0) {
+                            line = LinearLayout(this).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                setPadding((28 * dp).toInt(), 0, 0, 0)
+                            }
+                            list.addView(line)
+                        }
+                        line!!.addView(CheckBox(this).apply {
+                            text = p.second
+                            textSize = 14f
+                            isChecked = p in pick
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            setOnClickListener {
+                                if (p in pick) pick.remove(p) else pick.add(p)
+                                render()
+                            }
+                        })
+                    }
+                    if (sggs.size % 2 == 1) line!!.addView(View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+                    })
+                }
             }
-            .show()
-    }
+            summary.text = when (pick.size) {
+                0 -> "선택한 지역이 없어요"
+                Regions.sggOrder.size -> "전국 선택됨 (시·도를 누르면 전체 선택/해제, ▼를 누르면 시·군·구)"
+                else -> "${"%,d".format(pick.size)}개 시·군·구 선택됨"
+            }
+        }
 
-    private fun showSggDialog() {
-        val list = Regions.sggOrder.filter { it.first in selSido }
-        val labels: Array<CharSequence> = list.map { "${it.first} ${it.second}" as CharSequence }.toTypedArray()
-        val checked = BooleanArray(list.size) { list[it] in selSgg }
-        AlertDialog.Builder(this)
-            .setTitle("시·군·구 선택 (안 고르면 전부)")
-            .setMultiChoiceItems(labels, checked) { _, i, b -> checked[i] = b }
+        val y = scroll.scrollY
+        render()
+        scroll.scrollTo(0, y)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("검색할 지역")
+            .setView(root)
             .setPositiveButton("확인") { _, _ ->
-                selSgg.clear()
-                list.forEachIndexed { i, p -> if (checked[i]) selSgg.add(p) }
-                updateRegionButton(); updateEstimate(); refresh()
+                selSgg.clear(); selSgg.addAll(Regions.sggOrder.filter { it in pick })
+                saveRegionSel(); updateRegionButton(); updateEstimate()
             }
-            .setNeutralButton("전부") { _, _ ->
-                selSgg.clear(); updateRegionButton(); updateEstimate(); refresh()
-            }
-            .setNegativeButton("취소", null)
-            .show()
+            .setNeutralButton("전국", null)
+            .setNegativeButton("전체 해제", null)
+            .create()
+        dialog.setOnShowListener {
+            // 이 두 버튼은 창을 닫지 않고 선택만 바꿔요
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { pick.addAll(Regions.sggOrder); render() }
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { pick.clear(); render() }
+        }
+        dialog.show()
     }
 
     private fun updateEstimate() {
