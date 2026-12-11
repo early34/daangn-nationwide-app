@@ -47,6 +47,9 @@ class MainActivity : AppCompatActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val store = LinkedHashMap<String, Item>()
     private var search: NationwideSearch? = null
+    private lateinit var saved: SavedStore
+    private var currentMeta: SavedMeta? = null
+    private var lastAutoSave = 0L
     private var startedAt = 0L
     private var lastSkipped = 0
     private var etaText = ""
@@ -71,6 +74,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         Regions.load(this)
+        saved = SavedStore(this)
         selSido.addAll(Regions.sidoOrder)
         loadPrefs()
 
@@ -105,10 +109,12 @@ class MainActivity : AppCompatActivity() {
             refresh()
         }
         findViewById<Button>(R.id.btnShare).setOnClickListener { shareCsv() }
+        findViewById<Button>(R.id.btnSaved).setOnClickListener { showSavedDialog() }
 
         tvStatus.text = "검색어를 입력하고 [검색]을 누르세요. 결과를 누르면 당근 페이지가 열리고, 길게 누르면 내용을 볼 수 있어요."
         updateRegionButton()
         updateEstimate()
+        openLatestSaved()
     }
 
     override fun onDestroy() {
@@ -132,6 +138,10 @@ class MainActivity : AppCompatActivity() {
         store.clear()
         etaText = ""
         refresh()
+        val now = System.currentTimeMillis()
+        currentMeta = SavedMeta(now.toString(), kw, if (rbFull.isChecked) "full" else "quick",
+            btnRegion.text.toString().removePrefix("지역: "), now, 0, false)
+        lastAutoSave = now
         pbar.max = regions.size
         pbar.progress = 0
         startedAt = System.currentTimeMillis()
@@ -166,7 +176,8 @@ class MainActivity : AppCompatActivity() {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val took = (System.currentTimeMillis() - startedAt) / 1000
                 val sk = search?.skippedCount ?: lastSkipped
-                tvLog.text = (if (stopped) "중지됨" else "완료") + " · " +
+                saveCurrent(complete = !stopped)
+                tvLog.text = (if (stopped) "중지됨" else "완료") + " · 저장됨 · " +
                         (if (took >= 90) "${took / 60}분 ${took % 60}초" else "${took}초") +
                         " · 수집 ${"%,d".format(store.size)}건" + (if (sk > 0) " · 겹치는 동네 ${"%,d".format(sk)}곳 건너뜀" else "")
                 refresh()
@@ -180,6 +191,7 @@ class MainActivity : AppCompatActivity() {
     private val ticker = object : Runnable {
         override fun run() {
             if (dirty) { dirty = false; refresh() }
+            if (search != null && System.currentTimeMillis() - lastAutoSave > 20_000) saveCurrent(complete = false)
             if (search != null) main.postDelayed(this, 600)
         }
     }
@@ -195,7 +207,6 @@ class MainActivity : AppCompatActivity() {
         val ex = exclude.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         val out = store.values.filter { it ->
             if (it.instant && !includeInstant) return@filter false
-            if (!it.instant && it.sido !in selSido) return@filter false
             if (onSaleOnly && it.status != "판매중" && it.status.isNotEmpty()) return@filter false
             val p = it.price
             if (minPrice != null && (p == null || p < minPrice!!)) return@filter false
@@ -349,6 +360,80 @@ class MainActivity : AppCompatActivity() {
             .putBoolean("onSale", onSaleOnly).putBoolean("instant", includeInstant)
             .putBoolean("titleOnly", titleOnly).putString("exclude", exclude)
             .putLong("interval3", intervalMs).putBoolean("smart3", smart).apply()
+    }
+
+    // ------------------------------------------------------------------ 저장
+    private fun saveCurrent(complete: Boolean) {
+        val m = currentMeta ?: return
+        lastAutoSave = System.currentTimeMillis()
+        val snapshot = ArrayList(store.values)
+        val meta = m.copy(savedAt = lastAutoSave, count = snapshot.size, complete = complete)
+        currentMeta = meta
+        saved.saveAsync(meta, snapshot)
+    }
+
+    private fun openLatestSaved() {
+        Thread {
+            val latest = saved.list().firstOrNull() ?: return@Thread
+            val items = try { saved.load(latest.id) } catch (e: Exception) { emptyList() }
+            main.post { if (search == null && store.isEmpty()) showSaved(latest, items) }
+        }.start()
+    }
+
+    private fun showSaved(meta: SavedMeta, items: List<Item>) {
+        store.clear()
+        for (it in items) store[it.key] = it
+        currentMeta = meta
+        etKeyword.setText(meta.keyword)
+        pbar.progress = 0
+        etaText = ""
+        refresh()
+        val fmt = SimpleDateFormat("M월 d일 HH:mm", Locale.KOREA)
+        tvLog.text = "저장된 결과 · ${fmt.format(Date(meta.savedAt))} · ${meta.regionText}" +
+                (if (meta.mode == "full") " 전체 동네" else " 빠른 검색") + (if (meta.complete) "" else " (중간에 멈춤)")
+    }
+
+    private fun showSavedDialog() {
+        if (search != null) { toast("검색 중에는 열 수 없어요. 먼저 중지해 주세요."); return }
+        Thread {
+            val list = saved.list()
+            main.post {
+                if (list.isEmpty()) { toast("저장된 검색 결과가 없어요."); return@post }
+                val fmt = SimpleDateFormat("M/d HH:mm", Locale.KOREA)
+                val labels: Array<CharSequence> = list.map {
+                    ("${it.keyword}  ·  ${fmt.format(Date(it.savedAt))}  ·  ${"%,d".format(it.count)}건\n" +
+                            "${it.regionText} ${if (it.mode == "full") "전체 동네" else "빠른 검색"}" +
+                            (if (it.complete) "" else " · 중간에 멈춤")) as CharSequence
+                }.toTypedArray()
+                AlertDialog.Builder(this)
+                    .setTitle("저장된 검색 (최근 ${SavedStore.MAX_KEEP}건)")
+                    .setItems(labels) { _, i -> savedActions(list[i]) }
+                    .setNegativeButton("닫기", null)
+                    .show()
+            }
+        }.start()
+    }
+
+    private fun savedActions(meta: SavedMeta) {
+        AlertDialog.Builder(this)
+            .setTitle(meta.keyword)
+            .setItems(arrayOf<CharSequence>("열기", "삭제")) { _, which ->
+                if (which == 0) {
+                    Thread {
+                        val items = try { saved.load(meta.id) } catch (e: Exception) { emptyList() }
+                        main.post { showSaved(meta, items) }
+                    }.start()
+                } else {
+                    AlertDialog.Builder(this)
+                        .setMessage("'${meta.keyword}' 검색 결과를 삭제할까요? 되돌릴 수 없어요.")
+                        .setPositiveButton("삭제") { _, _ ->
+                            Thread { saved.delete(meta.id); main.post { toast("삭제했어요.") } }.start()
+                        }
+                        .setNegativeButton("취소", null)
+                        .show()
+                }
+            }
+            .show()
     }
 
     // ------------------------------------------------------------------ 기타

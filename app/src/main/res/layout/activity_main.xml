@@ -86,6 +86,11 @@
                     android:text="최신순" />
 
                 <Button
+                    android:id="@+id/btnSaved"
+                    style="@style/ChipButton"
+                    android:text="저장 목록" />
+
+                <Button
                     android:id="@+id/btnShare"
                     style="@style/ChipButton"
                     android:text="CSV 공유" />
