@@ -220,8 +220,13 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
-        <LinearLayout
+        <HorizontalScrollView
             android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:scrollbars="none">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:orientation="horizontal">
 
@@ -239,7 +244,13 @@
                 android:id="@+id/btnSaved"
                 style="@style/ChipButton"
                 android:text="저장 목록" />
+
+            <Button
+                android:id="@+id/btnFav"
+                style="@style/ChipButton"
+                android:text="♥ 관심 0" />
         </LinearLayout>
+        </HorizontalScrollView>
 
         <TextView
             android:id="@+id/tvEstimate"

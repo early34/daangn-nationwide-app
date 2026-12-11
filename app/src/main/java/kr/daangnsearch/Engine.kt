@@ -32,6 +32,7 @@ data class Item(
     val time: Long,          // epoch millis, 0 = 모름
     val url: String,
     val content: String,
+    val thumb: String = "",   // 작은 사진 주소 (300px)
 )
 
 object Regions {
@@ -164,6 +165,9 @@ fun parseArticle(a: JSONObject, seed: Region): Item {
         time = time,
         url = url,
         content = a.optString("content").trim(),
+        thumb = a.optString("thumbnail").let { t ->
+            if (t.isEmpty() || t == "null") "" else t.replace(Regex("s=\\d+x\\d+"), "s=300x300")
+        },
     )
 }
 

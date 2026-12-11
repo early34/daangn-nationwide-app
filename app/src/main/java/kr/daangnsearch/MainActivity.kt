@@ -47,6 +47,9 @@ class MainActivity : AppCompatActivity() {
     private val store = LinkedHashMap<String, Item>()
     private var search: NationwideSearch? = null
     private lateinit var saved: SavedStore
+    private lateinit var favs: Favorites
+    private lateinit var btnFav: Button
+    private var showingFavs = false
     private var currentMeta: SavedMeta? = null
     private var lastAutoSave = 0L
     private var startedAt = 0L
@@ -75,6 +78,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         Regions.load(this)
         saved = SavedStore(this)
+        favs = Favorites(this)
         loadRegionSel()
         loadPrefs()
 
@@ -99,6 +103,13 @@ class MainActivity : AppCompatActivity() {
         rv.adapter = adapter
         adapter.onClick = { openUrl(it.url) }
         adapter.onLongClick = { showDetail(it) }
+        adapter.isFav = { favs.contains(it.key) }
+        adapter.onHeart = { item ->
+            val added = favs.toggle(item)
+            toast(if (added) "관심 목록에 저장했어요" else "관심 목록에서 뺐어요")
+            updateFavButton()
+            refresh()
+        }
 
         btnSearch.setOnClickListener { if (search == null) startSearch() else stopSearch() }
         etKeyword.setOnEditorActionListener { _, actionId, _ ->
@@ -115,6 +126,13 @@ class MainActivity : AppCompatActivity() {
             refresh()
         }
         findViewById<Button>(R.id.btnSaved).setOnClickListener { showSavedDialog() }
+        btnFav = findViewById(R.id.btnFav)
+        btnFav.setOnClickListener {
+            showingFavs = !showingFavs
+            updateFavButton()
+            refresh()
+        }
+        updateFavButton()
 
         tvStatus.text = "검색어를 입력하고 [검색]을 누르세요. 결과를 누르면 당근 페이지가 열리고, 길게 누르면 내용을 볼 수 있어요."
         updateRegionButton()
@@ -143,6 +161,7 @@ class MainActivity : AppCompatActivity() {
 
         store.clear()
         etaText = ""
+        if (showingFavs) { showingFavs = false; updateFavButton() }
         refresh()
         val now = System.currentTimeMillis()
         currentMeta = SavedMeta(now.toString(), kw, if (rbFull.isChecked) "full" else "quick",
@@ -229,7 +248,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateFavButton() {
+        btnFav.text = if (showingFavs) "← 검색 결과" else "♥ 관심 ${favs.size}"
+    }
+
     private fun refresh() {
+        if (showingFavs) {
+            val list = favs.all().let { l ->
+                when (sortMode) {
+                    1 -> l.sortedBy { it.price ?: Long.MAX_VALUE }
+                    2 -> l.sortedByDescending { it.price ?: -1L }
+                    else -> l     // 최근에 저장한 순
+                }
+            }
+            adapter.submit(list)
+            tvStatus.text = if (list.isEmpty()) "관심 목록이 비어 있어요. 검색 결과에서 ♡를 누르면 여기에 모여요."
+                else "관심 목록 ${"%,d".format(list.size)}건 · ♥를 다시 누르면 빠져요"
+            return
+        }
         val items = filtered()
         adapter.submit(items)
         val local = items.count { !it.instant }
@@ -389,6 +425,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSaved(meta: SavedMeta, items: List<Item>) {
+        if (showingFavs) { showingFavs = false; updateFavButton() }
         store.clear()
         for (it in items) store[it.key] = it
         currentMeta = meta
@@ -483,8 +520,12 @@ class ResultAdapter : RecyclerView.Adapter<ResultAdapter.VH>() {
     private var items: List<Item> = emptyList()
     var onClick: (Item) -> Unit = {}
     var onLongClick: (Item) -> Unit = {}
+    var isFav: (Item) -> Boolean = { false }
+    var onHeart: (Item) -> Unit = {}
 
     class VH(v: View) : RecyclerView.ViewHolder(v) {
+        val thumb: android.widget.ImageView = v.findViewById(R.id.ivThumb)
+        val heart: android.widget.ImageView = v.findViewById(R.id.ivHeart)
         val title: TextView = v.findViewById(R.id.tvTitle)
         val price: TextView = v.findViewById(R.id.tvPrice)
         val badge: TextView = v.findViewById(R.id.tvBadge)
@@ -512,6 +553,20 @@ class ResultAdapter : RecyclerView.Adapter<ResultAdapter.VH>() {
         agoText(it.time).takeIf { s -> s.isNotEmpty() }?.let { s -> parts.add(s) }
         if (it.status != "판매중") parts.add(it.status)
         h.meta.text = parts.filter { s -> s.isNotEmpty() }.joinToString(" · ")
+
+        val radius = (10 * h.itemView.resources.displayMetrics.density).toInt()
+        if (it.thumb.isNotEmpty()) {
+            com.bumptech.glide.Glide.with(h.thumb)
+                .load(it.thumb)
+                .transform(com.bumptech.glide.load.resource.bitmap.CenterCrop(),
+                    com.bumptech.glide.load.resource.bitmap.RoundedCorners(radius))
+                .into(h.thumb)
+        } else {
+            com.bumptech.glide.Glide.with(h.thumb).clear(h.thumb)
+            h.thumb.setImageDrawable(null)
+        }
+        h.heart.setImageResource(if (isFav(it)) R.drawable.ic_heart_filled else R.drawable.ic_heart_outline)
+        h.heart.setOnClickListener { _ -> onHeart(it) }
         h.itemView.setOnClickListener { _ -> onClick(it) }
         h.itemView.setOnLongClickListener { _ -> onLongClick(it); true }
     }

@@ -81,24 +81,75 @@ class SavedStore(ctx: Context) {
         regionText = o.optString("regionText"), savedAt = o.optLong("savedAt"),
         count = o.optInt("count"), complete = o.optBoolean("complete"),
     )
+    private fun toJson(i: Item) = itemToJson(i)
+    private fun fromJson(o: JSONObject) = itemFromJson(o)
+}
 
-    private fun toJson(i: Item) = JSONObject()
-        .put("key", i.key).put("title", i.title).put("price", i.price ?: JSONObject.NULL)
-        .put("dong", i.dong).put("area", i.area).put("sido", i.sido ?: JSONObject.NULL)
-        .put("status", i.status).put("instant", i.instant).put("time", i.time)
-        .put("url", i.url).put("content", i.content)
+fun itemToJson(i: Item): JSONObject = JSONObject()
+    .put("key", i.key).put("title", i.title).put("price", i.price ?: JSONObject.NULL)
+    .put("dong", i.dong).put("area", i.area).put("sido", i.sido ?: JSONObject.NULL)
+    .put("status", i.status).put("instant", i.instant).put("time", i.time)
+    .put("url", i.url).put("content", i.content).put("thumb", i.thumb)
 
-    private fun fromJson(o: JSONObject) = Item(
-        key = o.optString("key"),
-        title = o.optString("title"),
-        price = if (o.isNull("price")) null else o.optLong("price"),
-        dong = o.optString("dong"),
-        area = o.optString("area"),
-        sido = if (o.isNull("sido")) null else o.optString("sido"),
-        status = o.optString("status"),
-        instant = o.optBoolean("instant"),
-        time = o.optLong("time"),
-        url = o.optString("url"),
-        content = o.optString("content"),
-    )
+fun itemFromJson(o: JSONObject) = Item(
+    key = o.optString("key"),
+    title = o.optString("title"),
+    price = if (o.isNull("price")) null else o.optLong("price"),
+    dong = o.optString("dong"),
+    area = o.optString("area"),
+    sido = if (o.isNull("sido")) null else o.optString("sido"),
+    status = o.optString("status"),
+    instant = o.optBoolean("instant"),
+    time = o.optLong("time"),
+    url = o.optString("url"),
+    content = o.optString("content"),
+    thumb = o.optString("thumb"),
+)
+
+/** 관심 목록: 하트를 누른 매물. files/favorites.json 에 저장 (최근에 추가한 것이 앞) */
+class Favorites(ctx: Context) {
+    private val file = File(ctx.filesDir, "favorites.json")
+    private val items = LinkedHashMap<String, Item>()
+    private val addedAt = HashMap<String, Long>()
+    private val io = Executors.newSingleThreadExecutor()
+
+    init {
+        try {
+            if (file.exists()) {
+                val arr = JSONArray(file.readText(Charsets.UTF_8))
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val it = itemFromJson(o)
+                    items[it.key] = it
+                    addedAt[it.key] = o.optLong("addedAt", 0L)
+                }
+            }
+        } catch (e: Exception) { }
+    }
+
+    val size: Int get() = items.size
+    fun contains(key: String) = items.containsKey(key)
+    /** 최근 추가 순 */
+    fun all(): List<Item> = items.values.sortedByDescending { addedAt[it.key] ?: 0L }
+
+    /** 추가했으면 true, 뺐으면 false */
+    fun toggle(item: Item): Boolean {
+        val added = if (items.containsKey(item.key)) { items.remove(item.key); addedAt.remove(item.key); false }
+        else { items[item.key] = item; addedAt[item.key] = System.currentTimeMillis(); true }
+        persist()
+        return added
+    }
+
+    private fun persist() {
+        val arr = JSONArray()
+        for (it in items.values) arr.put(itemToJson(it).put("addedAt", addedAt[it.key] ?: 0L))
+        val text = arr.toString()
+        io.execute {
+            try {
+                val tmp = File(file.parentFile, file.name + ".tmp")
+                tmp.writeText(text, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) { file.delete(); tmp.renameTo(file) }
+            } catch (e: Exception) { }
+        }
+    }
 }
