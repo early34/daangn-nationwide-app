@@ -7,6 +7,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -37,6 +38,7 @@ object Regions {
     var quick: List<Region> = emptyList(); private set
     var full: List<Region> = emptyList(); private set
     val sidoOrder = mutableListOf<String>()
+    val quickIdBySgg = HashMap<Pair<String, String>, Int>()
     val sggOrder = mutableListOf<Pair<String, String>>()
 
     fun load(ctx: Context) {
@@ -46,6 +48,7 @@ object Regions {
         for (r in quick) {
             if (r.sido !in sidoOrder) sidoOrder.add(r.sido)
             sggOrder.add(r.sido to r.sgg)
+            quickIdBySgg[r.sido to r.sgg] = r.id
         }
     }
 
@@ -171,23 +174,45 @@ interface SearchListener {
     fun onFinished(stopped: Boolean)
 }
 
+/**
+ * 시·군·구 단위로 묶어서 검색해요.
+ * smart = true 이면, 같은 시·군·구 안에서 새 매물이 거의 안 나오기 시작하면
+ * 나머지 동네는 이미 검색 범위에 들어간 것으로 보고 건너뛰어요.
+ *  - 첫 동네의 동네 매물이 SPARSE 미만이면: 검색 반경이 시·군·구 전체를 덮으므로 바로 건너뜀
+ *  - 그 외에는: 새 매물이 FEW 미만인 검색이 2번 연속 나오면 건너뜀
+ */
 class NationwideSearch(
     private val keyword: String,
     regions: List<Region>,
     private val workers: Int,
     private val delayMs: Long,
+    private val smart: Boolean,
     private val listener: SearchListener,
 ) {
-    private val jobs = ConcurrentLinkedQueue(regions)
+    companion object {
+        const val SPARSE = 100
+        const val FEW = 5
+    }
+
+    private val groups = ConcurrentLinkedQueue(
+        regions.groupBy { it.sido to it.sgg }.map { (k, g) ->
+            val q = Regions.quickIdBySgg[k]
+            g.sortedBy { if (it.id == q) 0 else 1 }      // 대표 동네부터
+        }
+    )
     private val total = regions.size
     private val done = AtomicInteger(0)
+    private val skipped = AtomicInteger(0)
     private val running = AtomicInteger(0)
+    private val seen: MutableSet<String> = ConcurrentHashMap.newKeySet()
     val stopped = AtomicBoolean(false)
     @Volatile private var slow = 1.0
     private val failStreak = AtomicInteger(0)
 
+    val skippedCount: Int get() = skipped.get()
+
     fun start() {
-        val n = workers.coerceIn(1, 4).coerceAtMost(total.coerceAtLeast(1))
+        val n = workers.coerceIn(1, 6).coerceAtMost(groups.size.coerceAtLeast(1))
         running.set(n)
         repeat(n) { Thread({ work() }, "search-$it").start() }
     }
@@ -197,7 +222,7 @@ class NationwideSearch(
     private fun nap() {
         val d = (delayMs * slow).toLong()
         val end = System.currentTimeMillis() + d + Random.nextLong(d / 2 + 1)
-        while (System.currentTimeMillis() < end && !stopped.get()) Thread.sleep(100)
+        while (System.currentTimeMillis() < end && !stopped.get()) Thread.sleep(50)
     }
 
     private fun record(ok: Boolean) {
@@ -218,30 +243,54 @@ class NationwideSearch(
         val client = DaangnClient()
         try {
             while (!stopped.get()) {
-                val region = jobs.poll() ?: break
-                val label = "${region.sido} ${region.sgg}(${region.dong})"
-                try {
-                    client.setRegion(region.id)
+                val group = groups.poll() ?: break
+                var lowStreak = 0
+                for ((idx, region) in group.withIndex()) {
+                    if (stopped.get()) break
+                    val label = "${region.sido} ${region.sgg}(${region.dong})"
+                    var skipRest = false
+                    try {
+                        client.setRegion(region.id)
+                        val data = client.search(keyword)
+                        val got = data.optJSONObject("searchRegion")?.optString("id") ?: ""
+                        if (got.isNotEmpty() && got != region.id.toString()) {
+                            listener.onLog("⚠ $label: 지역이 적용되지 않음 (응답 지역 $got)")
+                        }
+                        val arr = data.optJSONArray("buySellArticles")
+                        val items = ArrayList<Item>()
+                        if (arr != null) for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.let { items.add(parseArticle(it, region)) }
+                        }
+                        var local = 0
+                        var fresh = 0
+                        for (it in items) {
+                            val isNew = seen.add(it.key)
+                            if (!it.instant) { local++; if (isNew) fresh++ }
+                        }
+                        listener.onItems(items)
+                        listener.onLog("$label: 동네 매물 ${local}건 (새 매물 ${fresh})")
+                        record(true)
+                        if (smart && group.size > 1) {
+                            if (idx == 0 && local < SPARSE) skipRest = true
+                            else if (fresh < FEW) { lowStreak++; if (lowStreak >= 2) skipRest = true }
+                            else lowStreak = 0
+                        }
+                    } catch (e: Exception) {
+                        listener.onLog("✖ $label: ${e.message}")
+                        record(false)
+                    }
+                    listener.onProgress(done.incrementAndGet(), total)
+                    if (skipRest) {
+                        val rest = group.size - idx - 1
+                        if (rest > 0) {
+                            skipped.addAndGet(rest)
+                            listener.onLog("${region.sido} ${region.sgg}: 나머지 ${rest}곳은 이미 검색 범위라 건너뜀")
+                            listener.onProgress(done.addAndGet(rest), total)
+                        }
+                        break
+                    }
                     nap()
-                    val data = client.search(keyword)
-                    val got = data.optJSONObject("searchRegion")?.optString("id") ?: ""
-                    if (got.isNotEmpty() && got != region.id.toString()) {
-                        listener.onLog("⚠ $label: 지역이 적용되지 않음 (응답 지역 $got)")
-                    }
-                    val arr = data.optJSONArray("buySellArticles")
-                    val items = ArrayList<Item>()
-                    if (arr != null) for (i in 0 until arr.length()) {
-                        arr.optJSONObject(i)?.let { items.add(parseArticle(it, region)) }
-                    }
-                    listener.onItems(items)
-                    listener.onLog("$label: 동네 매물 ${items.count { !it.instant }}건")
-                    record(true)
-                } catch (e: Exception) {
-                    listener.onLog("✖ $label: ${e.message}")
-                    record(false)
                 }
-                listener.onProgress(done.incrementAndGet(), total)
-                nap()
             }
         } finally {
             if (running.decrementAndGet() == 0) listener.onFinished(stopped.get())

@@ -48,6 +48,7 @@ class MainActivity : AppCompatActivity() {
     private val store = LinkedHashMap<String, Item>()
     private var search: NationwideSearch? = null
     private var startedAt = 0L
+    private var lastSkipped = 0
     private var etaText = ""
     private var dirty = false
 
@@ -62,8 +63,9 @@ class MainActivity : AppCompatActivity() {
     private var includeInstant = true
     private var titleOnly = false
     private var exclude = ""
-    private var workers = 3
-    private var delayMs = 500L
+    private var workers = 4
+    private var delayMs = 400L
+    private var smart = true
     private var sortMode = 0      // 0 최신순, 1 낮은 가격순, 2 높은 가격순
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -138,7 +140,7 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         tvLog.text = "'$kw' 검색 시작: ${"%,d".format(regions.size)}개 지역"
 
-        val s = NationwideSearch(kw, regions, workers, delayMs, object : SearchListener {
+        val s = NationwideSearch(kw, regions, workers, delayMs, smart && rbFull.isChecked, object : SearchListener {
             override fun onItems(items: List<Item>) = main.post {
                 for (it in items) if (it.key.isNotEmpty() && !store.containsKey(it.key)) { store[it.key] = it; dirty = true }
             }.let { }
@@ -158,12 +160,16 @@ class MainActivity : AppCompatActivity() {
             }.let { }
 
             override fun onFinished(stopped: Boolean) = main.post {
+                lastSkipped = search?.skippedCount ?: 0
                 search = null
                 etaText = ""
                 btnSearch.text = "검색"
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val took = (System.currentTimeMillis() - startedAt) / 1000
-                tvLog.text = (if (stopped) "중지됨" else "완료") + " · ${took}초 · 수집 ${"%,d".format(store.size)}건"
+                val sk = search?.skippedCount ?: lastSkipped
+                tvLog.text = (if (stopped) "중지됨" else "완료") + " · " +
+                        (if (took >= 90) "${took / 60}분 ${took % 60}초" else "${took}초") +
+                        " · 수집 ${"%,d".format(store.size)}건" + (if (sk > 0) " · 겹치는 동네 ${"%,d".format(sk)}곳 건너뜀" else "")
                 refresh()
             }.let { }
         })
@@ -267,9 +273,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateEstimate() {
         val n = selectedRegions().size
-        val sec = n * (2.4 * delayMs / 1000.0 + 1.3) / workers
-        var t = "${"%,d".format(n)}곳 검색 · 예상 " + if (sec >= 90) "${(sec / 60).toInt()}분" else "${sec.toInt()}초"
-        if (n > 1000) t += " (오래 걸려요. 지역을 줄이면 빨라져요)"
+        val sec = n * (1.2 * delayMs / 1000.0 + 1.2) / workers
+        fun fmt(x: Double) = if (x >= 90) "${(x / 60).toInt()}분" else "${x.toInt()}초"
+        var t = "${"%,d".format(n)}곳 검색 · 예상 "
+        t += if (rbFull.isChecked && smart) {
+            val groups = selectedRegions().map { it.sido to it.sgg }.toSet().size
+            "${fmt(groups * (1.2 * delayMs / 1000.0 + 1.2) / workers)}~${fmt(sec)} (겹치는 동네는 건너뛰어요)"
+        } else fmt(sec)
+        if (n > 1000 && !(rbFull.isChecked && smart)) t += " (오래 걸려요. 지역을 줄이면 빨라져요)"
         tvEstimate.text = t
     }
 
@@ -287,13 +298,14 @@ class MainActivity : AppCompatActivity() {
         val cbTitle = CheckBox(this).apply { text = "제목에 검색어 포함만"; isChecked = titleOnly }
         val etEx = EditText(this).apply { hint = "제외어 (쉼표로 구분, 예: 케이스,충전기)"; setText(exclude) }
         val tvAdv = TextView(this).apply { text = "\n고급 설정"; textSize = 13f }
-        val etWorkers = num("동시 검색 수 (1~4)", workers.toString())
+        val etWorkers = num("동시 검색 수 (1~6)", workers.toString())
+        val cbSmart = CheckBox(this).apply { text = "전체 동네: 겹치는 동네 건너뛰기 (빠름)"; isChecked = smart }
         val etDelay = EditText(this).apply {
-            hint = "요청 간격 (초, 0.3 이상)"
+            hint = "요청 간격 (초, 0.2 이상)"
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
             setText((delayMs / 1000.0).toString())
         }
-        listOf(etMin, etMax, cbSale, cbInstant, cbTitle, etEx, tvAdv, etWorkers, etDelay).forEach { box.addView(it) }
+        listOf(etMin, etMax, cbSale, cbInstant, cbTitle, etEx, tvAdv, cbSmart, etWorkers, etDelay).forEach { box.addView(it) }
         val scroll = android.widget.ScrollView(this).apply { addView(box) }
 
         AlertDialog.Builder(this)
@@ -306,13 +318,14 @@ class MainActivity : AppCompatActivity() {
                 includeInstant = cbInstant.isChecked
                 titleOnly = cbTitle.isChecked
                 exclude = etEx.text.toString()
-                workers = (etWorkers.text.toString().toIntOrNull() ?: 3).coerceIn(1, 4)
-                delayMs = ((etDelay.text.toString().toDoubleOrNull() ?: 0.5).coerceIn(0.3, 5.0) * 1000).toLong()
+                workers = (etWorkers.text.toString().toIntOrNull() ?: 4).coerceIn(1, 6)
+                delayMs = ((etDelay.text.toString().toDoubleOrNull() ?: 0.4).coerceIn(0.2, 5.0) * 1000).toLong()
+                smart = cbSmart.isChecked
                 savePrefs(); updateEstimate(); refresh()
             }
             .setNeutralButton("초기화") { _, _ ->
                 minPrice = null; maxPrice = null; onSaleOnly = true; includeInstant = true
-                titleOnly = false; exclude = ""; workers = 3; delayMs = 500
+                titleOnly = false; exclude = ""; workers = 4; delayMs = 400; smart = true
                 savePrefs(); updateEstimate(); refresh()
             }
             .setNegativeButton("취소", null)
@@ -325,15 +338,17 @@ class MainActivity : AppCompatActivity() {
         includeInstant = p.getBoolean("instant", true)
         titleOnly = p.getBoolean("titleOnly", false)
         exclude = p.getString("exclude", "") ?: ""
-        workers = p.getInt("workers", 3)
-        delayMs = p.getLong("delay", 500)
+        // v2부터 기본값이 바뀌어 새 키를 써요
+        workers = p.getInt("workers2", 4)
+        delayMs = p.getLong("delay2", 400)
+        smart = p.getBoolean("smart", true)
     }
 
     private fun savePrefs() {
         getSharedPreferences("settings", MODE_PRIVATE).edit()
             .putBoolean("onSale", onSaleOnly).putBoolean("instant", includeInstant)
             .putBoolean("titleOnly", titleOnly).putString("exclude", exclude)
-            .putInt("workers", workers).putLong("delay", delayMs).apply()
+            .putInt("workers2", workers).putLong("delay2", delayMs).putBoolean("smart", smart).apply()
     }
 
     // ------------------------------------------------------------------ 기타
