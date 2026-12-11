@@ -48,7 +48,8 @@ class MainActivity : AppCompatActivity() {
     private var search: NationwideSearch? = null
     private lateinit var saved: SavedStore
     private lateinit var favs: Favorites
-    private lateinit var btnFav: Button
+    private lateinit var panelSearch: View
+    private lateinit var tvFavHeader: TextView
     private var showingFavs = false
     private var currentMeta: SavedMeta? = null
     private var lastAutoSave = 0L
@@ -126,11 +127,15 @@ class MainActivity : AppCompatActivity() {
             refresh()
         }
         findViewById<Button>(R.id.btnSaved).setOnClickListener { showSavedDialog() }
-        btnFav = findViewById(R.id.btnFav)
-        btnFav.setOnClickListener {
-            showingFavs = !showingFavs
-            updateFavButton()
-            refresh()
+        panelSearch = findViewById(R.id.panelSearch)
+        tvFavHeader = findViewById(R.id.tvFavHeader)
+        findViewById<View>(R.id.tabSearch).setOnClickListener { if (showingFavs) { showingFavs = false; updateFavButton(); refresh() } }
+        findViewById<View>(R.id.tabFav).setOnClickListener {
+            if (!showingFavs) {
+                showingFavs = true
+                (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(etKeyword.windowToken, 0)
+                updateFavButton(); refresh()
+            }
         }
         updateFavButton()
 
@@ -248,8 +253,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 아래 탭(검색 / 저장) 상태를 화면에 반영 */
     private fun updateFavButton() {
-        btnFav.text = if (showingFavs) "← 검색 결과" else "♥ 관심 ${favs.size}"
+        val on = 0xFFFF6F0F.toInt(); val off = 0xFFAAAAAA.toInt()
+        panelSearch.visibility = if (showingFavs) View.GONE else View.VISIBLE
+        tvFavHeader.visibility = if (showingFavs) View.VISIBLE else View.GONE
+        tvFavHeader.text = "관심 목록 · ${"%,d".format(favs.size)}건"
+        findViewById<android.widget.ImageView>(R.id.icTabSearch).setColorFilter(if (showingFavs) off else on)
+        findViewById<android.widget.ImageView>(R.id.icTabFav).setColorFilter(if (showingFavs) on else off)
+        findViewById<TextView>(R.id.tvTabSearch).setTextColor(if (showingFavs) off else on)
+        findViewById<TextView>(R.id.tvTabFav).setTextColor(if (showingFavs) on else off)
     }
 
     private fun refresh() {
@@ -262,8 +275,8 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             adapter.submit(list)
-            tvStatus.text = if (list.isEmpty()) "관심 목록이 비어 있어요. 검색 결과에서 ♡를 누르면 여기에 모여요."
-                else "관심 목록 ${"%,d".format(list.size)}건 · ♥를 다시 누르면 빠져요"
+            tvFavHeader.text = if (list.isEmpty()) "관심 목록이 비어 있어요\n검색 결과에서 ♡를 누르면 여기에 모여요"
+                else "관심 목록 · ${"%,d".format(list.size)}건"
             return
         }
         val items = filtered()
