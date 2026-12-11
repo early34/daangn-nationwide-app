@@ -175,92 +175,115 @@ interface SearchListener {
 }
 
 /**
- * 시·군·구 단위로 묶어서 검색해요.
- * smart = true 이면, 같은 시·군·구 안에서 새 매물이 거의 안 나오기 시작하면
- * 나머지 동네는 이미 검색 범위에 들어간 것으로 보고 건너뛰어요.
- *  - 첫 동네의 동네 매물이 SPARSE 미만이면: 검색 반경이 시·군·구 전체를 덮으므로 바로 건너뜀
- *  - 그 외에는: 새 매물이 FEW 미만인 검색이 2번 연속 나오면 건너뜀
+ * 당근은 한 번에 너무 자주 지역을 바꾸면 한동안 결과를 줄여서(예: 동네 매물 1건, 전체 54건) 돌려줘요.
+ * 그래서 이 엔진은
+ *  - 한 번에 하나씩만 검색하고 (동시 검색 없음)
+ *  - 지역을 바꿀 때마다 최소 간격(intervalMs)을 지키고
+ *  - 결과가 줄어든 응답을 알아채면 잠시 기다렸다가 같은 동네를 다시 검색해요.
+ * 줄어든 응답 판별: 바로구매 매물 수는 어느 지역에서 검색해도 거의 같으므로,
+ *   지금까지 본 최대치의 60% 미만으로 떨어지면 제한에 걸린 것으로 봐요.
+ *
+ * smart = true 이면 같은 시·군·구에서 새 매물이 거의 안 나올 때 나머지 동네를 건너뛰어요(빠르지만 일부 누락).
  */
 class NationwideSearch(
     private val keyword: String,
     regions: List<Region>,
-    private val workers: Int,
-    private val delayMs: Long,
+    private val intervalMs: Long,
     private val smart: Boolean,
     private val listener: SearchListener,
 ) {
     companion object {
         const val SPARSE = 100
         const val FEW = 5
+        const val COOLDOWN_MS = 20_000L
+        const val MAX_RETRY = 4
     }
 
-    private val groups = ConcurrentLinkedQueue(
-        regions.groupBy { it.sido to it.sgg }.map { (k, g) ->
-            val q = Regions.quickIdBySgg[k]
-            g.sortedBy { if (it.id == q) 0 else 1 }      // 대표 동네부터
-        }
-    )
+    private val groups = regions.groupBy { it.sido to it.sgg }.map { (k, g) ->
+        val q = Regions.quickIdBySgg[k]
+        g.sortedBy { if (it.id == q) 0 else 1 }      // 대표 동네부터
+    }
     private val total = regions.size
-    private val done = AtomicInteger(0)
-    private val skipped = AtomicInteger(0)
-    private val running = AtomicInteger(0)
-    private val seen: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private var done = 0
+    private var skipped = 0
+    private val seen = HashSet<String>()
     val stopped = AtomicBoolean(false)
     @Volatile private var slow = 1.0
-    private val failStreak = AtomicInteger(0)
+    private var lastSwitch = 0L
+    private var maxInstant = 0
+    private var goodStreak = 0
+    private var failStreak = 0
 
-    val skippedCount: Int get() = skipped.get()
+    val skippedCount: Int get() = skipped
 
-    fun start() {
-        val n = workers.coerceIn(1, 6).coerceAtMost(groups.size.coerceAtLeast(1))
-        running.set(n)
-        repeat(n) { Thread({ work() }, "search-$it").start() }
-    }
+    fun start() { Thread({ work() }, "search").start() }
 
     fun stop() = stopped.set(true)
 
-    private fun nap() {
-        val d = (delayMs * slow).toLong()
-        val end = System.currentTimeMillis() + d + Random.nextLong(d / 2 + 1)
+    private fun sleepFor(ms: Long) {
+        val end = System.currentTimeMillis() + ms
         while (System.currentTimeMillis() < end && !stopped.get()) Thread.sleep(50)
     }
 
-    private fun record(ok: Boolean) {
-        if (ok) {
-            failStreak.set(0)
-            if (slow > 1.0) slow = maxOf(1.0, slow * 0.9)
-            return
+    private fun pace() {
+        val gap = (intervalMs * slow).toLong() + Random.nextLong(300)
+        val wait = lastSwitch + gap - System.currentTimeMillis()
+        if (wait > 0) sleepFor(wait)
+        lastSwitch = System.currentTimeMillis()
+    }
+
+    /** 한 동네 검색. 제한에 걸리면 기다렸다 다시 시도. 성공하면 (전체 결과, 정상 여부) */
+    private fun searchRegion(client: DaangnClient, region: Region, label: String): Pair<List<Item>, Boolean>? {
+        for (attempt in 0..MAX_RETRY) {
+            if (stopped.get()) return null
+            pace()
+            try {
+                client.setRegion(region.id)
+                val data = client.search(keyword)
+                val arr = data.optJSONArray("buySellArticles")
+                val items = ArrayList<Item>()
+                if (arr != null) for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { items.add(parseArticle(it, region)) }
+                }
+                failStreak = 0
+                val instant = items.count { it.instant }
+                val limited = maxInstant >= 20 && instant < maxInstant * 0.6
+                if (!limited) {
+                    if (instant > maxInstant) maxInstant = instant
+                    if (++goodStreak >= 15 && slow > 1.0) { slow = maxOf(1.0, slow * 0.85); goodStreak = 0 }
+                    return items to true
+                }
+                goodStreak = 0
+                slow = minOf(4.0, slow * 1.5)
+                if (attempt == MAX_RETRY) {
+                    listener.onLog("⚠ $label: 속도 제한이 계속돼서 일부만 받았어요")
+                    return items to false
+                }
+                listener.onLog("⏸ 당근이 잠시 속도를 제한 중이에요. ${COOLDOWN_MS / 1000}초 쉬었다가 $label 다시 검색해요")
+                sleepFor(COOLDOWN_MS)
+            } catch (e: Exception) {
+                failStreak++
+                slow = minOf(4.0, slow * 1.5)
+                listener.onLog("✖ $label: ${e.message}")
+                if (failStreak >= 5) sleepFor(30_000)
+                if (attempt >= 1) return null
+            }
         }
-        val f = failStreak.incrementAndGet()
-        if (f == 5 || f == 10 || f == 20) {
-            slow = minOf(8.0, slow * 2)
-            listener.onLog("⚠ 연속 ${f}회 실패 → 속도를 낮춰요 (간격 ×${slow.toInt()})")
-        }
-        if (f >= 20) Thread.sleep(30000)
+        return null
     }
 
     private fun work() {
         val client = DaangnClient()
         try {
-            while (!stopped.get()) {
-                val group = groups.poll() ?: break
+            loop@ for (group in groups) {
                 var lowStreak = 0
                 for ((idx, region) in group.withIndex()) {
-                    if (stopped.get()) break
+                    if (stopped.get()) break@loop
                     val label = "${region.sido} ${region.sgg}(${region.dong})"
+                    val res = searchRegion(client, region, label)
                     var skipRest = false
-                    try {
-                        client.setRegion(region.id)
-                        val data = client.search(keyword)
-                        val got = data.optJSONObject("searchRegion")?.optString("id") ?: ""
-                        if (got.isNotEmpty() && got != region.id.toString()) {
-                            listener.onLog("⚠ $label: 지역이 적용되지 않음 (응답 지역 $got)")
-                        }
-                        val arr = data.optJSONArray("buySellArticles")
-                        val items = ArrayList<Item>()
-                        if (arr != null) for (i in 0 until arr.length()) {
-                            arr.optJSONObject(i)?.let { items.add(parseArticle(it, region)) }
-                        }
+                    if (res != null) {
+                        val (items, ok) = res
                         var local = 0
                         var fresh = 0
                         for (it in items) {
@@ -269,31 +292,28 @@ class NationwideSearch(
                         }
                         listener.onItems(items)
                         listener.onLog("$label: 동네 매물 ${local}건 (새 매물 ${fresh})")
-                        record(true)
-                        if (smart && group.size > 1) {
+                        if (smart && ok && group.size > 1) {
                             if (idx == 0 && local < SPARSE) skipRest = true
                             else if (fresh < FEW) { lowStreak++; if (lowStreak >= 2) skipRest = true }
                             else lowStreak = 0
                         }
-                    } catch (e: Exception) {
-                        listener.onLog("✖ $label: ${e.message}")
-                        record(false)
                     }
-                    listener.onProgress(done.incrementAndGet(), total)
+                    done++
+                    listener.onProgress(done, total)
                     if (skipRest) {
                         val rest = group.size - idx - 1
                         if (rest > 0) {
-                            skipped.addAndGet(rest)
-                            listener.onLog("${region.sido} ${region.sgg}: 나머지 ${rest}곳은 이미 검색 범위라 건너뜀")
-                            listener.onProgress(done.addAndGet(rest), total)
+                            skipped += rest
+                            done += rest
+                            listener.onLog("${region.sido} ${region.sgg}: 나머지 ${rest}곳은 건너뜀")
+                            listener.onProgress(done, total)
                         }
                         break
                     }
-                    nap()
                 }
             }
         } finally {
-            if (running.decrementAndGet() == 0) listener.onFinished(stopped.get())
+            listener.onFinished(stopped.get())
         }
     }
 }
