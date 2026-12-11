@@ -59,9 +59,11 @@ class MainActivity : AppCompatActivity() {
     private var dirty = false
 
     // 지역 선택 (비어 있으면 전부)
-    // 지역 선택: selSido == null 이면 전국, selGu == null 이면 그 시/도 전체
-    private var selSido: String? = null
-    private var selGu: String? = null
+    // 지역 선택 (여러 개 가능)
+    //  selSidos 비어 있음 = 전국
+    //  고른 시/도마다: 그 시/도의 구/군을 하나라도 골랐으면 그 구/군만, 아니면 시/도 전체
+    private val selSidos = LinkedHashSet<String>()
+    private val selGus = LinkedHashSet<Pair<String, String>>()
 
     // 필터/설정
     private var minPrice: Long? = null
@@ -152,9 +154,11 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ 검색
     private fun selectedRegions(): List<Region> {
         val pool = if (rbFull.isChecked) Regions.full else Regions.quick
-        val sd = selSido ?: return pool
-        val gu = selGu
-        return pool.filter { it.sido == sd && (gu == null || it.sgg == gu) }
+        if (selSidos.isEmpty()) return pool
+        val guSidos = selGus.map { it.first }.toSet()
+        return pool.filter { r ->
+            r.sido in selSidos && (r.sido !in guSidos || (r.sido to r.sgg) in selGus)
+        }
     }
 
     private fun startSearch() {
@@ -287,27 +291,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------ 지역 선택
-    private fun regionLabel(): String = when {
-        selSido == null -> "전국"
-        selGu == null -> "$selSido 전체"
-        else -> "$selSido $selGu"
+    private fun regionLabel(): String {
+        if (selSidos.isEmpty()) return "전국"
+        val guSidos = selGus.map { it.first }.toSet()
+        return selSidos.joinToString(", ") { sd ->
+            if (sd in guSidos) sd + " " + selGus.filter { it.first == sd }.joinToString("·") { it.second } else "$sd 전체"
+        }
+    }
+
+    private fun moreText(list: List<String>, empty: String) = when (list.size) {
+        0 -> empty
+        1 -> list[0]
+        else -> "${list[0]} 외 ${list.size - 1}"
     }
 
     private fun updateRegionButton() {
-        tvSido.text = selSido ?: "전국"
-        tvGu.text = selGu ?: "전체"
-        tvGu.setTextColor(if (selSido == null) 0xFFAAAAAA.toInt() else 0xFF222222.toInt())
+        tvSido.text = moreText(selSidos.toList(), "전국")
+        tvGu.text = moreText(selGus.map { it.second }, "전체")
+        tvGu.setTextColor(if (selSidos.isEmpty()) 0xFFAAAAAA.toInt() else 0xFF222222.toInt())
     }
 
     private fun loadRegionSel() {
         val p = getSharedPreferences("settings", MODE_PRIVATE)
-        selSido = p.getString("sido", null)?.takeIf { it in Regions.sidoOrder }
-        selGu = p.getString("gu", null)?.takeIf { g -> Regions.sggOrder.any { it.first == selSido && it.second == g } }
+        selSidos.clear(); selGus.clear()
+        p.getString("sidos", "")!!.split("\n").filter { it in Regions.sidoOrder }.forEach { selSidos.add(it) }
+        val want = p.getString("gus", "")!!.split("\n").toSet()
+        Regions.sggOrder.filter { it.first in selSidos && "${it.first}|${it.second}" in want }.forEach { selGus.add(it) }
     }
 
     private fun saveRegionSel() {
         getSharedPreferences("settings", MODE_PRIVATE).edit()
-            .putString("sido", selSido).putString("gu", selGu).apply()
+            .putString("sidos", selSidos.joinToString("\n"))
+            .putString("gus", selGus.joinToString("\n") { "${it.first}|${it.second}" }).apply()
     }
 
     private fun regionChanged() {
@@ -315,34 +330,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pickSido() {
-        val names = listOf("전국") + Regions.sidoOrder
+        val names = Regions.sidoOrder
         val labels: Array<CharSequence> = names.map { it as CharSequence }.toTypedArray()
-        val cur = selSido?.let { names.indexOf(it) } ?: 0
+        val checked = BooleanArray(names.size) { names[it] in selSidos }
         AlertDialog.Builder(this)
-            .setTitle("시/도")
-            .setSingleChoiceItems(labels, cur) { d, i ->
-                val newSido = if (i == 0) null else names[i]
-                if (newSido != selSido) selGu = null
-                selSido = newSido
+            .setTitle("시/도 (여러 개 선택 가능)")
+            .setMultiChoiceItems(labels, checked) { _, i, b -> checked[i] = b }
+            .setPositiveButton("확인") { _, _ ->
+                selSidos.clear()
+                names.forEachIndexed { i, n -> if (checked[i]) selSidos.add(n) }
+                selGus.retainAll { it.first in selSidos }
                 regionChanged()
-                d.dismiss()
             }
+            .setNeutralButton("전국") { _, _ -> selSidos.clear(); selGus.clear(); regionChanged() }
+            .setNegativeButton("취소", null)
             .show()
     }
 
     private fun pickGu() {
-        val sd = selSido
-        if (sd == null) { toast("시/도를 먼저 골라 주세요."); pickSido(); return }
-        val names = listOf("전체") + Regions.sggOrder.filter { it.first == sd }.map { it.second }
-        val labels: Array<CharSequence> = names.map { it as CharSequence }.toTypedArray()
-        val cur = selGu?.let { names.indexOf(it) } ?: 0
+        if (selSidos.isEmpty()) { toast("시/도를 먼저 골라 주세요."); pickSido(); return }
+        val list = Regions.sggOrder.filter { it.first in selSidos }
+        val multi = selSidos.size > 1
+        val labels: Array<CharSequence> = list.map { (if (multi) "${it.first} ${it.second}" else it.second) as CharSequence }.toTypedArray()
+        val checked = BooleanArray(list.size) { list[it] in selGus }
         AlertDialog.Builder(this)
-            .setTitle("$sd 구/군")
-            .setSingleChoiceItems(labels, cur) { d, i ->
-                selGu = if (i == 0) null else names[i]
+            .setTitle("구/군 (안 고른 시/도는 전체)")
+            .setMultiChoiceItems(labels, checked) { _, i, b -> checked[i] = b }
+            .setPositiveButton("확인") { _, _ ->
+                selGus.clear()
+                list.forEachIndexed { i, p -> if (checked[i]) selGus.add(p) }
                 regionChanged()
-                d.dismiss()
             }
+            .setNeutralButton("전체") { _, _ -> selGus.clear(); regionChanged() }
+            .setNegativeButton("취소", null)
             .show()
     }
 
