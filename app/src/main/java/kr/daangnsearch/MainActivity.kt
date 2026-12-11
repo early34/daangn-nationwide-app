@@ -22,11 +22,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.FileProvider
 import androidx.recyclerview.widget.DividerItemDecoration
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -108,7 +106,6 @@ class MainActivity : AppCompatActivity() {
             btnSort.text = arrayOf("최신순", "낮은 가격순", "높은 가격순")[sortMode]
             refresh()
         }
-        findViewById<Button>(R.id.btnShare).setOnClickListener { shareCsv() }
         findViewById<Button>(R.id.btnSaved).setOnClickListener { showSavedDialog() }
 
         tvStatus.text = "검색어를 입력하고 [검색]을 누르세요. 결과를 누르면 당근 페이지가 열리고, 길게 누르면 내용을 볼 수 있어요."
@@ -521,30 +518,6 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("당근에서 열기") { _, _ -> openUrl(it.url) }
             .setNegativeButton("닫기", null)
             .show()
-    }
-
-    private fun shareCsv() {
-        val items = filtered()
-        if (items.isEmpty()) { toast("공유할 결과가 없어요."); return }
-        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.KOREA)
-        fun q(s: String) = "\"" + s.replace("\"", "\"\"") + "\""
-        val sb = StringBuilder("﻿제목,가격,동네,검색 기준 지역,등록/끌올,상태,구분,링크\n")
-        for (i in items) {
-            sb.append(listOf(q(i.title), i.price?.toString() ?: "", q(i.dong), q(i.area),
-                if (i.time > 0) fmt.format(Date(i.time)) else "", i.status,
-                if (i.instant) "바로구매" else "직거래", i.url).joinToString(",")).append('\n')
-        }
-        val dir = File(cacheDir, "exports").apply { mkdirs() }
-        val kw = etKeyword.text.toString().trim().ifEmpty { "검색" }.replace(Regex("[^\\p{L}\\p{N} _-]"), "")
-        val f = File(dir, "당근_${kw}_${SimpleDateFormat("yyyyMMdd_HHmm", Locale.KOREA).format(Date())}.csv")
-        f.writeText(sb.toString(), Charsets.UTF_8)
-        val uri = FileProvider.getUriForFile(this, "$packageName.files", f)
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = "text/csv"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(Intent.createChooser(send, "검색 결과 공유"))
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
