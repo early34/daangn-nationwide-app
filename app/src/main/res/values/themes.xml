@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">전국당근</string>
+    <string name="app_name">당근레이더</string>
 
     <style name="AppTheme" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="colorPrimary">#FF7E36</item>
@@ -16,5 +16,5 @@
         <item name="android:textSize">13sp</item>
     </style>
 
-    <color name="ic_bg">#FF7E36</color>
+    <color name="ic_bg">#14284B</color>
 </resources>
