@@ -62,6 +62,9 @@ class MainActivity : AppCompatActivity() {
     private var progDone = 0
     private var progTotal = 0
     private var etaDeadline = 0L      // 예상 종료 시각 (0 = 아직 모름)
+    // 이어서 검색
+    private val doneIds = HashSet<Int>()
+    private var progOffset = 0        // 이전에 이미 끝낸 동네 수
     private var dirty = false
 
     // 지역 선택 (비어 있으면 전부)
@@ -167,29 +170,80 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 검색 조건 표시값: 검색어·방식·검색할 동네 목록이 같으면 같은 값 */
+    private fun searchSig(kw: String, regions: List<Region>): String {
+        val mode = if (rbFull.isChecked) "full" else "quick"
+        val ids = regions.joinToString(",") { it.id.toString() }
+        return "$mode|${kw.lowercase()}|${regions.size}|${ids.hashCode()}"
+    }
+
     private fun startSearch() {
         val kw = etKeyword.text.toString().trim()
         if (kw.isEmpty()) { toast("검색어를 입력해 주세요."); return }
         val regions = selectedRegions()
         if (regions.isEmpty()) { toast("검색할 지역을 골라 주세요."); return }
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(etKeyword.windowToken, 0)
+        val sig = searchSig(kw, regions)
+        btnSearch.isEnabled = false
+        Thread {
+            // 같은 조건으로 중간에 멈춘 검색이 있으면 이어서 할지 물어봐요
+            val prev = saved.list().firstOrNull { it.sig == sig && !it.complete && it.doneIds.isNotEmpty() }
+            val prevItems = prev?.let { try { saved.load(it.id) } catch (e: Exception) { emptyList() } }
+            main.post {
+                btnSearch.isEnabled = true
+                if (prev == null) { beginSearch(kw, regions, sig, null, emptyList()); return@post }
+                val left = regions.count { it.id !in prev.doneIds }
+                val fmt = SimpleDateFormat("M월 d일 HH:mm", Locale.KOREA)
+                AlertDialog.Builder(this)
+                    .setTitle("이어서 검색할까요?")
+                    .setMessage("${fmt.format(Date(prev.savedAt))}에 같은 조건으로 검색하다 멈췄어요.\n\n" +
+                            "· 검색한 동네: ${"%,d".format(regions.size - left)} / ${"%,d".format(regions.size)}곳\n" +
+                            "· 찾은 매물: ${"%,d".format(prev.count)}건\n\n" +
+                            "이어서 하면 남은 ${"%,d".format(left)}곳만 검색해요.")
+                    .setPositiveButton("이어서 검색") { _, _ -> beginSearch(kw, regions, sig, prev, prevItems ?: emptyList()) }
+                    .setNegativeButton("처음부터") { _, _ -> beginSearch(kw, regions, sig, null, emptyList()) }
+                    .setNeutralButton("취소", null)
+                    .show()
+            }
+        }.start()
+    }
 
+    private fun beginSearch(kw: String, allRegions: List<Region>, sig: String, resume: SavedMeta?, resumeItems: List<Item>) {
+        if (search != null) return
         store.clear()
+        doneIds.clear()
         etaText = ""
         if (showingFavs) { showingFavs = false; updateFavButton() }
-        refresh()
         val now = System.currentTimeMillis()
-        currentMeta = SavedMeta(now.toString(), kw, if (rbFull.isChecked) "full" else "quick",
-            regionLabel(), now, 0, false)
+        val regions: List<Region>
+        if (resume != null) {
+            for (it in resumeItems) store[it.key] = it
+            doneIds.addAll(resume.doneIds)
+            regions = allRegions.filter { it.id !in doneIds }
+            currentMeta = resume.copy(total = allRegions.size)
+        } else {
+            regions = allRegions
+            currentMeta = SavedMeta(now.toString(), kw, if (rbFull.isChecked) "full" else "quick",
+                regionLabel(), now, 0, false, sig, allRegions.size, emptySet())
+        }
+        progOffset = allRegions.size - regions.size
+        refresh()
+        if (regions.isEmpty()) {          // 남은 동네가 없으면 바로 완료 처리
+            saveCurrent(complete = true)
+            tvLog.text = "이미 모든 동네를 검색했어요 · 수집 ${"%,d".format(store.size)}건"
+            return
+        }
         lastAutoSave = now
-        progressLog.clear(); progDone = 0; progTotal = regions.size; etaDeadline = 0L
-        progressLog.addLast(now to 0)
-        pbar.max = regions.size
-        pbar.progress = 0
+        progressLog.clear(); progDone = progOffset; progTotal = allRegions.size; etaDeadline = 0L
+        progressLog.addLast(now to progOffset)
+        pbar.max = allRegions.size
+        pbar.progress = progOffset
         startedAt = System.currentTimeMillis()
         btnSearch.text = "중지"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        tvLog.text = "'$kw' 검색 시작: ${"%,d".format(regions.size)}개 지역"
+        tvLog.text = if (resume != null)
+            "'$kw' 이어서 검색: 남은 ${"%,d".format(regions.size)}곳 (전체 ${"%,d".format(allRegions.size)}곳)"
+        else "'$kw' 검색 시작: ${"%,d".format(regions.size)}개 지역"
 
         val s = NationwideSearch(kw, regions, intervalMs, smart && rbFull.isChecked, object : SearchListener {
             override fun onItems(items: List<Item>) = main.post {
@@ -198,9 +252,11 @@ class MainActivity : AppCompatActivity() {
 
             override fun onLog(msg: String) = main.post { tvLog.text = msg }.let { }
 
+            override fun onRegionDone(id: Int) = main.post { doneIds.add(id) }.let { }
+
             override fun onProgress(done: Int, total: Int) = main.post {
-                pbar.progress = done
-                onProgressTick(done, total)
+                pbar.progress = progOffset + done
+                onProgressTick(progOffset + done, progOffset + total)
             }.let { }
 
             override fun onFinished(stopped: Boolean) = main.post {
@@ -210,12 +266,18 @@ class MainActivity : AppCompatActivity() {
                 btnSearch.text = "검색"
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val took = (System.currentTimeMillis() - startedAt) / 1000
-                val sk = search?.skippedCount ?: lastSkipped
-                saveCurrent(complete = !stopped)
-                learnSpeed((System.currentTimeMillis() - startedAt) / 1000.0, progDone - lastSkipped)
+                val sk = lastSkipped
+                val finished = !stopped && doneIds.size >= progTotal
+                saveCurrent(complete = finished)
+                learnSpeed((System.currentTimeMillis() - startedAt) / 1000.0, progDone - progOffset - lastSkipped)
                 etaDeadline = 0L
-                tvLog.text = (if (stopped) "중지됨" else "완료") + " · 저장됨 · " +
-                        (if (took >= 90) "${took / 60}분 ${took % 60}초" else "${took}초") +
+                val failed = progTotal - doneIds.size
+                tvLog.text = (when {
+                    finished -> "완료"
+                    stopped -> "중지됨 (같은 조건으로 다시 검색하면 이어서 할 수 있어요)"
+                    else -> "완료 · 실패한 ${failed}곳은 다시 검색하면 이어서 해요"
+                }) +
+                        " · 저장됨 · " + (if (took >= 90) "${took / 60}분 ${took % 60}초" else "${took}초") +
                         " · 수집 ${"%,d".format(store.size)}건" + (if (sk > 0) " · 겹치는 동네 ${"%,d".format(sk)}곳 건너뜀" else "")
                 refresh()
             }.let { }
@@ -503,13 +565,15 @@ class MainActivity : AppCompatActivity() {
         val m = currentMeta ?: return
         lastAutoSave = System.currentTimeMillis()
         val snapshot = ArrayList(store.values)
-        val meta = m.copy(savedAt = lastAutoSave, count = snapshot.size, complete = complete)
+        val meta = m.copy(savedAt = lastAutoSave, count = snapshot.size, complete = complete,
+            doneIds = HashSet(doneIds))
         currentMeta = meta
         saved.saveAsync(meta, snapshot)
     }
 
     private fun showSaved(meta: SavedMeta, items: List<Item>) {
         if (showingFavs) { showingFavs = false; updateFavButton() }
+        doneIds.clear(); doneIds.addAll(meta.doneIds)
         store.clear()
         for (it in items) store[it.key] = it
         currentMeta = meta

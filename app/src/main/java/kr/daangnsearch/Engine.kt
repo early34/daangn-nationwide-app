@@ -176,6 +176,8 @@ interface SearchListener {
     fun onLog(msg: String)
     fun onProgress(done: Int, total: Int)
     fun onFinished(stopped: Boolean)
+    /** 동네 하나를 끝냈거나 건너뛰었을 때 (이어서 검색용) */
+    fun onRegionDone(id: Int) {}
 }
 
 /**
@@ -302,11 +304,13 @@ class NationwideSearch(
                             else lowStreak = 0
                         }
                     }
+                    if (res != null) listener.onRegionDone(region.id)
                     done++
                     listener.onProgress(done, total)
                     if (skipRest) {
                         val rest = group.size - idx - 1
                         if (rest > 0) {
+                            for (r in group.subList(idx + 1, group.size)) listener.onRegionDone(r.id)
                             skipped += rest
                             done += rest
                             listener.onLog("${region.sido} ${region.sgg}: 나머지 ${rest}곳은 건너뜀")

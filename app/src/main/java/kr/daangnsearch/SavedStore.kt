@@ -15,6 +15,9 @@ data class SavedMeta(
     val savedAt: Long,
     val count: Int,
     val complete: Boolean,   // 끝까지 검색했는지
+    val sig: String = "",    // 검색 조건(검색어·방식·지역 목록) 표시값: 같으면 이어서 검색 가능
+    val total: Int = 0,      // 검색할 동네 수
+    val doneIds: Set<Int> = emptySet(),   // 이미 검색한(또는 건너뛴) 동네 ID
 )
 
 /**
@@ -75,11 +78,15 @@ class SavedStore(ctx: Context) {
         .put("id", m.id).put("keyword", m.keyword).put("mode", m.mode)
         .put("regionText", m.regionText).put("savedAt", m.savedAt)
         .put("count", m.count).put("complete", m.complete)
+        .put("sig", m.sig).put("total", m.total)
+        .put("doneIds", JSONArray().apply { m.doneIds.forEach { put(it) } })
 
     private fun parseMeta(o: JSONObject) = SavedMeta(
         id = o.getString("id"), keyword = o.optString("keyword"), mode = o.optString("mode", "quick"),
         regionText = o.optString("regionText"), savedAt = o.optLong("savedAt"),
         count = o.optInt("count"), complete = o.optBoolean("complete"),
+        sig = o.optString("sig"), total = o.optInt("total"),
+        doneIds = o.optJSONArray("doneIds")?.let { a -> (0 until a.length()).map { a.optInt(it) }.toSet() } ?: emptySet(),
     )
     private fun toJson(i: Item) = itemToJson(i)
     private fun fromJson(o: JSONObject) = itemFromJson(o)
