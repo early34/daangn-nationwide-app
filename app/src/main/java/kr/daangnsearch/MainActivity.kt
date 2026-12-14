@@ -65,6 +65,8 @@ class MainActivity : AppCompatActivity() {
     // 이어서 검색
     private val doneIds = HashSet<Int>()
     private var progOffset = 0        // 이전에 이미 끝낸 동네 수
+    private var resumable: SavedMeta? = null   // 이어서 검색할 수 있는 멈춘 검색
+    private lateinit var btnResume: Button
     private var dirty = false
 
     // 지역 선택 (비어 있으면 전부)
@@ -124,6 +126,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnSearch.setOnClickListener { if (search == null) startSearch() else stopSearch() }
+        btnResume = findViewById(R.id.btnResume)
+        btnResume.setOnClickListener { resumeSearch() }
+        Thread {
+            val last = saved.list().firstOrNull()
+            main.post { if (search == null && last != null && !last.complete) { resumable = last; updateResumeButton() } }
+        }.start()
         etKeyword.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEARCH) { if (search == null) startSearch(); true } else false
         }
@@ -177,35 +185,40 @@ class MainActivity : AppCompatActivity() {
         return "$mode|${kw.lowercase()}|${regions.size}|${ids.hashCode()}"
     }
 
+    /** [검색]: 언제나 처음부터 새로 검색 */
     private fun startSearch() {
         val kw = etKeyword.text.toString().trim()
         if (kw.isEmpty()) { toast("검색어를 입력해 주세요."); return }
         val regions = selectedRegions()
         if (regions.isEmpty()) { toast("검색할 지역을 골라 주세요."); return }
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(etKeyword.windowToken, 0)
-        val sig = searchSig(kw, regions)
-        btnSearch.isEnabled = false
+        beginSearch(kw, regions, searchSig(kw, regions), null, emptyList())
+    }
+
+    /** [이어서 검색]: 멈춘 검색의 남은 동네만 검색 */
+    private fun resumeSearch() {
+        val meta = resumable ?: return
+        if (search != null) return
+        val pool = (if (meta.mode == "full") Regions.full else Regions.quick).associateBy { it.id }
+        val regions = meta.allIds.mapNotNull { pool[it] }
+        if (regions.isEmpty()) { toast("이어서 검색할 정보가 없어요."); resumable = null; updateResumeButton(); return }
+        btnResume.isEnabled = false
         Thread {
-            // 같은 조건으로 중간에 멈춘 검색이 있으면 이어서 할지 물어봐요
-            val prev = saved.list().firstOrNull { it.sig == sig && !it.complete && it.doneIds.isNotEmpty() }
-            val prevItems = prev?.let { try { saved.load(it.id) } catch (e: Exception) { emptyList() } }
+            val items = try { saved.load(meta.id) } catch (e: Exception) { emptyList() }
             main.post {
-                btnSearch.isEnabled = true
-                if (prev == null) { beginSearch(kw, regions, sig, null, emptyList()); return@post }
-                val left = regions.count { it.id !in prev.doneIds }
-                val fmt = SimpleDateFormat("M월 d일 HH:mm", Locale.KOREA)
-                AlertDialog.Builder(this)
-                    .setTitle("이어서 검색할까요?")
-                    .setMessage("${fmt.format(Date(prev.savedAt))}에 같은 조건으로 검색하다 멈췄어요.\n\n" +
-                            "· 검색한 동네: ${"%,d".format(regions.size - left)} / ${"%,d".format(regions.size)}곳\n" +
-                            "· 찾은 매물: ${"%,d".format(prev.count)}건\n\n" +
-                            "이어서 하면 남은 ${"%,d".format(left)}곳만 검색해요.")
-                    .setPositiveButton("이어서 검색") { _, _ -> beginSearch(kw, regions, sig, prev, prevItems ?: emptyList()) }
-                    .setNegativeButton("처음부터") { _, _ -> beginSearch(kw, regions, sig, null, emptyList()) }
-                    .setNeutralButton("취소", null)
-                    .show()
+                btnResume.isEnabled = true
+                etKeyword.setText(meta.keyword)
+                if (meta.mode == "full") rbFull.isChecked = true else findViewById<RadioButton>(R.id.rbQuick).isChecked = true
+                beginSearch(meta.keyword, regions, meta.sig, meta, items)
             }
         }.start()
+    }
+
+    private fun updateResumeButton() {
+        val m = resumable
+        val ok = search == null && m != null && !m.complete && m.allIds.isNotEmpty() && m.doneIds.size < m.allIds.size
+        btnResume.visibility = if (ok) View.VISIBLE else View.GONE
+        if (ok && m != null) btnResume.text = "이어서 검색 (${"%,d".format(m.allIds.size - m.doneIds.size)}곳)"
     }
 
     private fun beginSearch(kw: String, allRegions: List<Region>, sig: String, resume: SavedMeta?, resumeItems: List<Item>) {
@@ -220,16 +233,18 @@ class MainActivity : AppCompatActivity() {
             for (it in resumeItems) store[it.key] = it
             doneIds.addAll(resume.doneIds)
             regions = allRegions.filter { it.id !in doneIds }
-            currentMeta = resume.copy(total = allRegions.size)
+            currentMeta = resume.copy(total = allRegions.size,
+                allIds = resume.allIds.ifEmpty { allRegions.map { it.id } })
         } else {
             regions = allRegions
             currentMeta = SavedMeta(now.toString(), kw, if (rbFull.isChecked) "full" else "quick",
-                regionLabel(), now, 0, false, sig, allRegions.size, emptySet())
+                regionLabel(), now, 0, false, sig, allRegions.size, emptySet(), allRegions.map { it.id })
         }
         progOffset = allRegions.size - regions.size
         refresh()
         if (regions.isEmpty()) {          // 남은 동네가 없으면 바로 완료 처리
             saveCurrent(complete = true)
+            resumable = null; updateResumeButton()
             tvLog.text = "이미 모든 동네를 검색했어요 · 수집 ${"%,d".format(store.size)}건"
             return
         }
@@ -269,6 +284,8 @@ class MainActivity : AppCompatActivity() {
                 val sk = lastSkipped
                 val finished = !stopped && doneIds.size >= progTotal
                 saveCurrent(complete = finished)
+                resumable = if (finished) null else currentMeta
+                updateResumeButton()
                 learnSpeed((System.currentTimeMillis() - startedAt) / 1000.0, progDone - progOffset - lastSkipped)
                 etaDeadline = 0L
                 val failed = progTotal - doneIds.size
@@ -283,6 +300,8 @@ class MainActivity : AppCompatActivity() {
             }.let { }
         })
         search = s
+        resumable = null
+        updateResumeButton()
         s.start()
         main.post(ticker)
     }
@@ -574,6 +593,8 @@ class MainActivity : AppCompatActivity() {
     private fun showSaved(meta: SavedMeta, items: List<Item>) {
         if (showingFavs) { showingFavs = false; updateFavButton() }
         doneIds.clear(); doneIds.addAll(meta.doneIds)
+        resumable = if (!meta.complete) meta else null
+        updateResumeButton()
         store.clear()
         for (it in items) store[it.key] = it
         currentMeta = meta
