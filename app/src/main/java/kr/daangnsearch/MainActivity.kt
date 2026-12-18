@@ -81,7 +81,8 @@ class MainActivity : AppCompatActivity() {
     private var maxPrice: Long? = null
     private var onSaleOnly = true
     private var includeInstant = true
-    private var titleOnly = false
+    private var titleOnly = true      // 검색어가 제목에 있는 것만 보기 (기본 켜짐)
+    private var hiddenByTitle = 0
     private var exclude = ""
     private var intervalMs = 3000L   // 지역 전환 최소 간격
     private var smart = false
@@ -146,6 +147,10 @@ class MainActivity : AppCompatActivity() {
             refresh()
         }
         findViewById<Button>(R.id.btnSaved).setOnClickListener { showSavedDialog() }
+        findViewById<CheckBox>(R.id.cbExact).apply {
+            isChecked = titleOnly
+            setOnCheckedChangeListener { _, b -> titleOnly = b; savePrefs(); refresh() }
+        }
         panelSearch = findViewById(R.id.panelSearch)
         tvFavHeader = findViewById(R.id.tvFavHeader)
         findViewById<View>(R.id.tabSearch).setOnClickListener { if (showingFavs) { showingFavs = false; updateFavButton(); refresh() } }
@@ -321,8 +326,9 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ 목록
     private fun filtered(): List<Item> {
-        val tokens = etKeyword.text.toString().lowercase().split(" ").filter { it.isNotBlank() }
+        val tokens = TextMatch.tokens(currentMeta?.keyword ?: etKeyword.text.toString())
         val ex = exclude.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        var hidden = 0
         val out = store.values.filter { it ->
             if (it.instant && !includeInstant) return@filter false
             if (onSaleOnly && it.status != "판매중" && it.status.isNotEmpty()) return@filter false
@@ -330,10 +336,11 @@ class MainActivity : AppCompatActivity() {
             if (minPrice != null && (p == null || p < minPrice!!)) return@filter false
             if (maxPrice != null && (p == null || p > maxPrice!!)) return@filter false
             val t = it.title.lowercase()
-            if (titleOnly && !tokens.all { k -> t.contains(k) }) return@filter false
             if (ex.any { w -> t.contains(w) }) return@filter false
+            if (titleOnly && !TextMatch.titleHasAll(it.title, tokens)) { hidden++; return@filter false }
             true
         }
+        hiddenByTitle = hidden
         return when (sortMode) {
             1 -> out.sortedBy { it.price ?: Long.MAX_VALUE }
             2 -> out.sortedByDescending { it.price ?: -1L }
@@ -371,7 +378,8 @@ class MainActivity : AppCompatActivity() {
         adapter.submit(items)
         val local = items.count { !it.instant }
         baseStatus = "표시 ${"%,d".format(items.size)}건 (직거래 ${"%,d".format(local)} · 바로구매 " +
-                "${"%,d".format(items.size - local)}) / 수집 ${"%,d".format(store.size)}건"
+                "${"%,d".format(items.size - local)}) / 수집 ${"%,d".format(store.size)}건" +
+                (if (hiddenByTitle > 0) " · 검색어와 다른 ${"%,d".format(hiddenByTitle)}건 숨김" else "")
         if (search != null) updateEtaText() else tvStatus.text = baseStatus + etaText
     }
 
@@ -526,7 +534,6 @@ class MainActivity : AppCompatActivity() {
         val etMax = num("최고 가격 (원)", maxPrice?.toString() ?: "")
         val cbSale = CheckBox(this).apply { text = "판매중만"; isChecked = onSaleOnly }
         val cbInstant = CheckBox(this).apply { text = "바로구매(전국 택배) 포함"; isChecked = includeInstant }
-        val cbTitle = CheckBox(this).apply { text = "제목에 검색어 포함만"; isChecked = titleOnly }
         val etEx = EditText(this).apply { hint = "제외어 (쉼표로 구분, 예: 케이스,충전기)"; setText(exclude) }
         val tvAdv = TextView(this).apply { text = "\n고급 설정"; textSize = 13f }
         val cbSmart = CheckBox(this).apply { text = "전체 동네: 겹치는 동네 건너뛰기 (빠르지만 일부 누락)"; isChecked = smart }
@@ -536,7 +543,7 @@ class MainActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
             setText((intervalMs / 1000.0).toString())
         }
-        listOf(etMin, etMax, cbSale, cbInstant, cbTitle, etEx, tvAdv, cbSmart, tvDelay, etDelay).forEach { box.addView(it) }
+        listOf(etMin, etMax, cbSale, cbInstant, etEx, tvAdv, cbSmart, tvDelay, etDelay).forEach { box.addView(it) }
         val scroll = android.widget.ScrollView(this).apply { addView(box) }
 
         AlertDialog.Builder(this)
@@ -547,7 +554,6 @@ class MainActivity : AppCompatActivity() {
                 maxPrice = etMax.text.toString().replace(",", "").toLongOrNull()
                 onSaleOnly = cbSale.isChecked
                 includeInstant = cbInstant.isChecked
-                titleOnly = cbTitle.isChecked
                 exclude = etEx.text.toString()
                 intervalMs = ((etDelay.text.toString().toDoubleOrNull() ?: 3.0).coerceIn(2.0, 30.0) * 1000).toLong()
                 smart = cbSmart.isChecked
@@ -555,7 +561,7 @@ class MainActivity : AppCompatActivity() {
             }
             .setNeutralButton("초기화") { _, _ ->
                 minPrice = null; maxPrice = null; onSaleOnly = true; includeInstant = true
-                titleOnly = false; exclude = ""; intervalMs = 3000; smart = false
+                exclude = ""; intervalMs = 3000; smart = false
                 savePrefs(); updateEstimate(); refresh()
             }
             .setNegativeButton("취소", null)
@@ -566,7 +572,7 @@ class MainActivity : AppCompatActivity() {
         val p = getSharedPreferences("settings", MODE_PRIVATE)
         onSaleOnly = p.getBoolean("onSale", true)
         includeInstant = p.getBoolean("instant", true)
-        titleOnly = p.getBoolean("titleOnly", false)
+        titleOnly = p.getBoolean("titleOnly3", true)
         exclude = p.getString("exclude", "") ?: ""
         intervalMs = p.getLong("interval3", 3000)
         smart = p.getBoolean("smart3", false)
@@ -575,7 +581,7 @@ class MainActivity : AppCompatActivity() {
     private fun savePrefs() {
         getSharedPreferences("settings", MODE_PRIVATE).edit()
             .putBoolean("onSale", onSaleOnly).putBoolean("instant", includeInstant)
-            .putBoolean("titleOnly", titleOnly).putString("exclude", exclude)
+            .putBoolean("titleOnly3", titleOnly).putString("exclude", exclude)
             .putLong("interval3", intervalMs).putBoolean("smart3", smart).apply()
     }
 

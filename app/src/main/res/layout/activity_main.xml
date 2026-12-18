@@ -262,6 +262,14 @@
         </LinearLayout>
         </HorizontalScrollView>
 
+        <CheckBox
+            android:id="@+id/cbExact"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="검색어가 제목에 있는 것만 보기"
+            android:textSize="14sp" />
+
         <TextView
             android:id="@+id/tvEstimate"
             android:layout_width="match_parent"
