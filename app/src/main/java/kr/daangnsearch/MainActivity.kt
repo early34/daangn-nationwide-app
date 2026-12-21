@@ -29,7 +29,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), SessionUi {
 
     private lateinit var etKeyword: EditText
     private lateinit var btnSearch: Button
@@ -44,27 +44,32 @@ class MainActivity : AppCompatActivity() {
     private val adapter = ResultAdapter()
 
     private val main = Handler(Looper.getMainLooper())
-    private val store = LinkedHashMap<String, Item>()
-    private var search: NationwideSearch? = null
+    // 검색 상태는 SearchSession(앱 전체)이 들고 있어요. 화면이 다시 만들어져도 그대로 이어져요.
+    private val store get() = SearchSession.store
+    private var search: NationwideSearch?
+        get() = SearchSession.search
+        set(v) { SearchSession.search = v }
     private lateinit var saved: SavedStore
     private lateinit var favs: Favorites
     private lateinit var panelSearch: View
     private lateinit var tvFavHeader: TextView
     private var showingFavs = false
-    private var currentMeta: SavedMeta? = null
-    private var lastAutoSave = 0L
-    private var startedAt = 0L
-    private var lastSkipped = 0
+    private var currentMeta: SavedMeta?
+        get() = SearchSession.meta
+        set(v) { SearchSession.meta = v }
+
+
+
     private var etaText = ""
     private var baseStatus = ""
     // 남은 시간 계산: 최근 진행 기록 (시각, 완료 수)
-    private val progressLog = ArrayDeque<Pair<Long, Int>>()
-    private var progDone = 0
-    private var progTotal = 0
-    private var etaDeadline = 0L      // 예상 종료 시각 (0 = 아직 모름)
+
+    private val progDone get() = SearchSession.progDone
+    private val progTotal get() = SearchSession.progTotal
+    private val etaDeadline get() = SearchSession.etaDeadline
     // 이어서 검색
-    private val doneIds = HashSet<Int>()
-    private var progOffset = 0        // 이전에 이미 끝낸 동네 수
+    private val doneIds get() = SearchSession.doneIds
+
     private var resumable: SavedMeta? = null   // 이어서 검색할 수 있는 멈춘 검색
     private lateinit var btnResume: Button
     private var dirty = false
@@ -92,7 +97,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         Regions.load(this)
-        saved = SavedStore(this)
+        SearchSession.init(this)
+        saved = SearchSession.saved
         favs = Favorites(this)
         loadRegionSel()
         loadPrefs()
@@ -169,8 +175,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        search?.stop()
+        // 검색은 멈추지 않아요 (SearchService 가 백그라운드에서 이어가요). 화면 연결만 끊어요.
+        if (SearchSession.ui === this) SearchSession.ui = null
         super.onDestroy()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        SearchSession.ui = this
+        if (search != null) {
+            // 백그라운드에서 진행된 내용을 화면에 반영
+            btnSearch.text = "중지"
+            pbar.max = progTotal.coerceAtLeast(1)
+            pbar.progress = progDone
+            if (SearchSession.lastLog.isNotEmpty()) tvLog.text = SearchSession.lastLog
+            refresh()
+            main.removeCallbacks(ticker); main.post(ticker)
+        } else if (btnSearch.text == "중지") {
+            // 화면이 없는 동안 검색이 끝났어요
+            onSessionFinished(stopped = false, finished = currentMeta?.complete == true)
+        }
+    }
+
+    // ------------------------------------------------------------------ SearchSession 알림 받기
+    override fun onSessionItems() { dirty = true }
+    override fun onSessionLog(msg: String) { tvLog.text = msg }
+    override fun onSessionProgress() { pbar.progress = progDone; updateEtaText() }
+    override fun onSessionFinished(stopped: Boolean, finished: Boolean) {
+        etaText = ""
+        btnSearch.text = "검색"
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        resumable = if (finished) null else currentMeta
+        updateResumeButton()
+        updateEstimate()
+        tvLog.text = SearchSession.lastLog
+        refresh()
     }
 
     // ------------------------------------------------------------------ 검색
@@ -245,7 +284,8 @@ class MainActivity : AppCompatActivity() {
             currentMeta = SavedMeta(now.toString(), kw, if (rbFull.isChecked) "full" else "quick",
                 regionLabel(), now, 0, false, sig, allRegions.size, emptySet(), allRegions.map { it.id })
         }
-        progOffset = allRegions.size - regions.size
+        SearchSession.progOffset = allRegions.size - regions.size
+        SearchSession.progTotal = allRegions.size
         refresh()
         if (regions.isEmpty()) {          // 남은 동네가 없으면 바로 완료 처리
             saveCurrent(complete = true)
@@ -253,74 +293,44 @@ class MainActivity : AppCompatActivity() {
             tvLog.text = "이미 모든 동네를 검색했어요 · 수집 ${"%,d".format(store.size)}건"
             return
         }
-        lastAutoSave = now
-        progressLog.clear(); progDone = progOffset; progTotal = allRegions.size; etaDeadline = 0L
-        progressLog.addLast(now to progOffset)
+        askNotificationPermission()
         pbar.max = allRegions.size
-        pbar.progress = progOffset
-        startedAt = System.currentTimeMillis()
+        pbar.progress = SearchSession.progOffset
         btnSearch.text = "중지"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         tvLog.text = if (resume != null)
             "'$kw' 이어서 검색: 남은 ${"%,d".format(regions.size)}곳 (전체 ${"%,d".format(allRegions.size)}곳)"
         else "'$kw' 검색 시작: ${"%,d".format(regions.size)}개 지역"
-
-        val s = NationwideSearch(kw, regions, intervalMs, smart && rbFull.isChecked, object : SearchListener {
-            override fun onItems(items: List<Item>) = main.post {
-                for (it in items) if (it.key.isNotEmpty() && !store.containsKey(it.key)) { store[it.key] = it; dirty = true }
-            }.let { }
-
-            override fun onLog(msg: String) = main.post { tvLog.text = msg }.let { }
-
-            override fun onRegionDone(id: Int) = main.post { doneIds.add(id) }.let { }
-
-            override fun onProgress(done: Int, total: Int) = main.post {
-                pbar.progress = progOffset + done
-                onProgressTick(progOffset + done, progOffset + total)
-            }.let { }
-
-            override fun onFinished(stopped: Boolean) = main.post {
-                lastSkipped = search?.skippedCount ?: 0
-                search = null
-                etaText = ""
-                btnSearch.text = "검색"
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                val took = (System.currentTimeMillis() - startedAt) / 1000
-                val sk = lastSkipped
-                val finished = !stopped && doneIds.size >= progTotal
-                saveCurrent(complete = finished)
-                resumable = if (finished) null else currentMeta
-                updateResumeButton()
-                learnSpeed((System.currentTimeMillis() - startedAt) / 1000.0, progDone - progOffset - lastSkipped)
-                etaDeadline = 0L
-                val failed = progTotal - doneIds.size
-                tvLog.text = (when {
-                    finished -> "완료"
-                    stopped -> "중지됨 (같은 조건으로 다시 검색하면 이어서 할 수 있어요)"
-                    else -> "완료 · 실패한 ${failed}곳은 다시 검색하면 이어서 해요"
-                }) +
-                        " · 저장됨 · " + (if (took >= 90) "${took / 60}분 ${took % 60}초" else "${took}초") +
-                        " · 수집 ${"%,d".format(store.size)}건" + (if (sk > 0) " · 겹치는 동네 ${"%,d".format(sk)}곳 건너뜀" else "")
-                refresh()
-            }.let { }
-        })
-        search = s
+        SearchSession.lastLog = tvLog.text.toString()
+        SearchSession.ui = this
+        SearchSession.run(kw, regions, intervalMs, smart && rbFull.isChecked)
         resumable = null
         updateResumeButton()
-        s.start()
+        main.removeCallbacks(ticker)
         main.post(ticker)
+    }
+
+    /** 안드로이드 13 이상: 진행 알림을 보여 주려면 알림 권한이 필요해요 (거절해도 검색은 돼요) */
+    private fun askNotificationPermission() {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            val p = getSharedPreferences("settings", MODE_PRIVATE)
+            if (!p.getBoolean("askedNotif", false)) {
+                p.edit().putBoolean("askedNotif", true).apply()
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+            }
+        }
     }
 
     private val ticker = object : Runnable {
         override fun run() {
             if (dirty) { dirty = false; refresh() } else if (search != null) updateEtaText()
-            if (search != null && System.currentTimeMillis() - lastAutoSave > 20_000) saveCurrent(complete = false)
             if (search != null) main.postDelayed(this, 600)
         }
     }
 
     private fun stopSearch() {
-        search?.stop()
+        SearchSession.stop()
         tvLog.text = "중지 요청… 진행 중인 지역까지만 마치고 멈춰요."
     }
 
@@ -460,36 +470,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------ 남은 시간
-    /** 동네 하나에 걸리는 시간(초). 지난 검색에서 실제로 걸린 시간을 배워서 써요. */
-    private fun secPerRegion(): Double {
-        val overhead = getSharedPreferences("settings", MODE_PRIVATE).getFloat("overhead", 1.2f).toDouble()
-        return intervalMs / 1000.0 + overhead.coerceIn(0.3, 20.0)
-    }
-
-    /** 검색이 끝나면 실제 속도를 기억 (지역 간격을 뺀 나머지 = 요청 시간 + 제한 대기) */
-    private fun learnSpeed(elapsedSec: Double, searched: Int) {
-        if (searched < 10) return
-        val overhead = elapsedSec / searched - intervalMs / 1000.0
-        val p = getSharedPreferences("settings", MODE_PRIVATE)
-        val old = p.getFloat("overhead", -1f)
-        val v = if (old < 0) overhead else 0.6 * old + 0.4 * overhead
-        p.edit().putFloat("overhead", v.coerceIn(0.3, 20.0).toFloat()).apply()
-        updateEstimate()
-    }
-
-    private fun onProgressTick(done: Int, total: Int) {
-        val now = System.currentTimeMillis()
-        progDone = done; progTotal = total
-        progressLog.addLast(now to done)
-        while (progressLog.size > 21) progressLog.removeFirst()
-        val left = total - done
-        etaDeadline = if (left <= 0) 0L else {
-            val (t0, d0) = progressLog.first()
-            val rate = if (done - d0 >= 3 && now > t0) (done - d0) * 1000.0 / (now - t0) else 1.0 / secPerRegion()
-            now + (left / rate * 1000).toLong()
-        }
-        updateEtaText()
-    }
+    private fun secPerRegion(): Double = SearchSession.secPerRegion(intervalMs)
 
     /** 1초마다 줄어드는 남은 시간 표시 */
     private fun updateEtaText() {
@@ -543,7 +524,20 @@ class MainActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
             setText((intervalMs / 1000.0).toString())
         }
-        listOf(etMin, etMax, cbSale, cbInstant, etEx, tvAdv, cbSmart, tvDelay, etDelay).forEach { box.addView(it) }
+        val btnBattery = Button(this).apply {
+            text = "배터리 최적화 끄기 (백그라운드 검색이 멈출 때)"
+            textSize = 13f
+            setOnClickListener {
+                try {
+                    startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    toast("목록에서 '당근레이더'를 찾아 '최적화 안 함' 또는 '제한 없음'으로 바꿔 주세요.")
+                } catch (e: Exception) {
+                    startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")))
+                }
+            }
+        }
+        listOf(etMin, etMax, cbSale, cbInstant, etEx, tvAdv, cbSmart, tvDelay, etDelay, btnBattery).forEach { box.addView(it) }
         val scroll = android.widget.ScrollView(this).apply { addView(box) }
 
         AlertDialog.Builder(this)
@@ -586,15 +580,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------ 저장
-    private fun saveCurrent(complete: Boolean) {
-        val m = currentMeta ?: return
-        lastAutoSave = System.currentTimeMillis()
-        val snapshot = ArrayList(store.values)
-        val meta = m.copy(savedAt = lastAutoSave, count = snapshot.size, complete = complete,
-            doneIds = HashSet(doneIds))
-        currentMeta = meta
-        saved.saveAsync(meta, snapshot)
-    }
+    private fun saveCurrent(complete: Boolean) = SearchSession.saveCurrent(complete)
 
     private fun showSaved(meta: SavedMeta, items: List<Item>) {
         if (showingFavs) { showingFavs = false; updateFavButton() }
