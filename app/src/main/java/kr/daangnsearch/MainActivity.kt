@@ -475,7 +475,11 @@ class MainActivity : AppCompatActivity(), SessionUi {
     /** 1초마다 줄어드는 남은 시간 표시 */
     private fun updateEtaText() {
         val prog = " · 진행 ${"%,d".format(progDone)}/${"%,d".format(progTotal)}"
-        etaText = if (etaDeadline == 0L) prog else {
+        val bu = SearchSession.blockedUntil
+        etaText = if (bu > System.currentTimeMillis()) {
+            val left = (bu - System.currentTimeMillis()) / 1000
+            prog + " · ⛔ 당근 막힘으로 대기 중 (${left / 60}분 ${left % 60}초 뒤 다시 시도)"
+        } else if (etaDeadline == 0L) prog else {
             val sec = ((etaDeadline - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
             prog + " · 남은 시간 " + when {
                 sec >= 3600 -> "약 ${sec / 3600}시간 ${(sec % 3600) / 60}분"

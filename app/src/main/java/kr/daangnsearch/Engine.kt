@@ -205,6 +205,8 @@ interface SearchListener {
     fun onFinished(stopped: Boolean)
     /** 동네 하나를 끝냈거나 건너뛰었을 때 (이어서 검색용) */
     fun onRegionDone(id: Int) {}
+    /** 당근이 검색을 막아서 기다리는 중: untilMs 에 다시 시도 (0 = 막힘 풀림) */
+    fun onBlocked(untilMs: Long) {}
 }
 
 /**
@@ -229,6 +231,7 @@ class NationwideSearch(
         const val SPARSE = 100
         const val FEW = 5
         const val COOLDOWN_MS = 25_000L
+        const val PROBE = "자전거"          // 막힘 확인용: 어디서나 매물이 많은 단어
         const val MAX_RETRY = 5
     }
 
@@ -267,7 +270,9 @@ class NationwideSearch(
 
     /** 한 동네 검색. 제한에 걸리면 기다렸다 다시 시도. 성공하면 (전체 결과, 정상 여부) */
     private fun searchRegion(client: DaangnClient, region: Region, label: String): Pair<List<Item>, Boolean>? {
-        for (attempt in 0..MAX_RETRY) {
+        var attempt = -1
+        while (attempt < MAX_RETRY) {
+            attempt++
             if (stopped.get()) return null
             pace()
             try {
@@ -283,6 +288,12 @@ class NationwideSearch(
                 // (정상 응답은 광고가 1개 이상이고, 보통 90~280건)
                 val total = items.size
                 val ads = data.optJSONArray("productAds")?.length() ?: 0
+                // 결과 0건 + 광고 0개: 원래 없는 물건일 수도, 당근이 막은 것일 수도 있어요 → 흔한 단어로 확인
+                if (total == 0 && ads == 0 && isBlocked(client)) {
+                    if (!waitWhileBlocked(client, region)) return null
+                    attempt--                     // 막힘 대기는 재시도 횟수로 세지 않아요
+                    continue
+                }
                 val looksLimited = ads == 0 && total in 40..60
                 val dropped = maxTotal >= 120 && total < maxTotal * 0.5
                 val limited = looksLimited || dropped
@@ -311,6 +322,51 @@ class NationwideSearch(
             }
         }
         return null
+    }
+
+    /** 매물이 늘 많은 단어로 검색해 봐서 0건이면 '막힘'으로 봐요 */
+    private fun isBlocked(client: DaangnClient): Boolean {
+        return try {
+            pace()
+            val d = client.search(PROBE)
+            (d.optJSONArray("buySellArticles")?.length() ?: 0) == 0 && (d.optJSONArray("productAds")?.length() ?: 0) == 0
+        } catch (e: Exception) { false }
+    }
+
+    /**
+     * 막힘이 풀릴 때까지 기다려요: 10분 → 15분 → 20분 … (최대 30분 간격), 모두 합쳐 3시간까지.
+     * 풀리면 true, [중지]를 눌렀거나 3시간이 지나면 false.
+     */
+    private fun waitWhileBlocked(client: DaangnClient, region: Region): Boolean {
+        var waitMin = 10L
+        val started = System.currentTimeMillis()
+        val fmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.KOREA)
+        while (!stopped.get()) {
+            if (System.currentTimeMillis() - started > 3 * 60 * 60 * 1000L) {
+                listener.onBlocked(0)
+                listener.onLog("⛔ 3시간이 지나도 당근의 막힘이 풀리지 않아 멈췄어요. 나중에 [이어서 검색]을 눌러 주세요")
+                stopped.set(true)
+                return false
+            }
+            val until = System.currentTimeMillis() + waitMin * 60_000
+            listener.onBlocked(until)
+            listener.onLog("⛔ 지금 당근이 이 인터넷 연결의 검색을 막고 있어요. ${fmt.format(java.util.Date(until))}에 자동으로 다시 시도해요")
+            sleepFor(waitMin * 60_000)
+            if (stopped.get()) break
+            try {
+                pace()
+                client.setRegion(region.id)
+                if (!isBlocked(client)) {
+                    listener.onBlocked(0)
+                    listener.onLog("✅ 막힘이 풀렸어요. 검색을 이어서 해요")
+                    slow = maxOf(slow, 2.0)        // 풀린 직후엔 천천히
+                    return true
+                }
+            } catch (e: Exception) { }
+            waitMin = minOf(30L, waitMin + 5)
+        }
+        listener.onBlocked(0)
+        return false
     }
 
     private fun work() {

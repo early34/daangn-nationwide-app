@@ -34,9 +34,9 @@ class SearchService : Service() {
 
         private var lastUpdate = 0L
         /** 진행 알림 새로 고침 (너무 자주 바꾸지 않게 2초 간격) */
-        fun update(ctx: Context) {
+        fun update(ctx: Context, force: Boolean = false) {
             val now = System.currentTimeMillis()
-            if (now - lastUpdate < 2000) return
+            if (!force && now - lastUpdate < 2000) return
             lastUpdate = now
             val nm = ctx.getSystemService(NotificationManager::class.java)
             try { nm.notify(ID_RUN, running(ctx)) } catch (e: SecurityException) { }

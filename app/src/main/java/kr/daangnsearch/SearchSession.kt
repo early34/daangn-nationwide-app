@@ -36,6 +36,7 @@ object SearchSession {
     var etaDeadline = 0L
     var intervalMs = 3000L
     var lastLog = ""
+    var blockedUntil = 0L      // 당근 막힘으로 기다리는 중이면 다시 시도할 시각
     var ui: SessionUi? = null
 
     val running: Boolean get() = search != null
@@ -103,6 +104,12 @@ object SearchSession {
 
             override fun onRegionDone(id: Int) = main.post { doneIds.add(id) }.let { }
 
+            override fun onBlocked(untilMs: Long) = main.post {
+                blockedUntil = untilMs
+                SearchService.update(app, force = true)
+                ui?.onSessionProgress()
+            }.let { }
+
             override fun onProgress(done: Int, total: Int) = main.post {
                 tick(progOffset + done, progOffset + total)
                 SearchService.update(app)
@@ -137,6 +144,7 @@ object SearchSession {
     private fun finish(stopped: Boolean) {
         lastSkipped = search?.skippedCount ?: 0
         search = null
+        blockedUntil = 0L
         main.removeCallbacks(autoSaver)
         val took = (System.currentTimeMillis() - startedAt) / 1000
         val finished = !stopped && doneIds.size >= progTotal
@@ -158,6 +166,10 @@ object SearchSession {
     /** 알림에 쓸 한 줄 요약 */
     fun notificationText(): String {
         val kw = meta?.keyword ?: ""
+        if (blockedUntil > System.currentTimeMillis()) {
+            val t = java.text.SimpleDateFormat("HH:mm", java.util.Locale.KOREA).format(java.util.Date(blockedUntil))
+            return "'$kw' 당근이 검색을 막아서 기다리는 중 · $t 에 다시 시도 · ${"%,d".format(progDone)}/${"%,d".format(progTotal)}곳"
+        }
         val sec = if (etaDeadline > 0) ((etaDeadline - System.currentTimeMillis()) / 1000).coerceAtLeast(0) else -1
         val eta = when {
             sec < 0 -> ""
