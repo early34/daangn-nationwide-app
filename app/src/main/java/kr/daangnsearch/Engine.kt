@@ -259,8 +259,8 @@ class NationwideSearch(
                 val looksLimited = ads == 0 && total in 40..60
                 val dropped = maxTotal >= 120 && total < maxTotal * 0.5
                 val limited = looksLimited || dropped
-                // 광고 없이 결과가 원래 적은 드문 검색어일 수도 있어서, 의심만 되는 경우엔 2번까지만 다시 해 봐요
-                val giveUp = attempt == MAX_RETRY || (looksLimited && !dropped && attempt >= 2)
+                // 광고 없이 결과가 원래 적은 드문 검색어일 수도 있어서, 의심만 되는 경우엔 3번까지만 다시 해 봐요
+                val giveUp = attempt == MAX_RETRY || (looksLimited && !dropped && attempt >= 3)
                 if (!limited || giveUp) {
                     if (!limited) {
                         if (total > maxTotal) maxTotal = total
