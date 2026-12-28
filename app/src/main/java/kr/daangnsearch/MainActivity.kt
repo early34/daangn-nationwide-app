@@ -537,7 +537,12 @@ class MainActivity : AppCompatActivity(), SessionUi {
                 }
             }
         }
-        listOf(etMin, etMax, cbSale, cbInstant, etEx, tvAdv, cbSmart, tvDelay, etDelay, btnBattery).forEach { box.addView(it) }
+val btnDiag = Button(this).apply {
+            text = "연결 진단 (검색이 안 될 때)"
+            textSize = 13f
+            setOnClickListener { runDiagnosis() }
+        }
+        listOf(etMin, etMax, cbSale, cbInstant, etEx, tvAdv, cbSmart, tvDelay, etDelay, btnBattery, btnDiag).forEach { box.addView(it) }
         val scroll = android.widget.ScrollView(this).apply { addView(box) }
 
         AlertDialog.Builder(this)
@@ -657,6 +662,42 @@ class MainActivity : AppCompatActivity(), SessionUi {
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    /** 당근과 주고받는 과정을 단계별로 확인해서 보여 줘요 (캡처해서 보내 주시면 원인을 찾을 수 있어요) */
+    private fun runDiagnosis() {
+        if (search != null) { toast("검색 중에는 진단할 수 없어요. 먼저 중지해 주세요."); return }
+        val kw = etKeyword.text.toString().trim().ifEmpty { "자전거" }
+        val region = selectedRegions().firstOrNull() ?: Regions.quick.first()
+        val dlg = AlertDialog.Builder(this).setTitle("연결 진단 중…").setMessage("잠시만 기다려 주세요 (최대 1분)").setCancelable(false).show()
+        Thread {
+            val report = try { DaangnClient().diagnose(region.id, kw) } catch (e: Exception) { "진단 실패: ${e.message}" }
+            val v = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }
+            val net = try {
+                val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+                val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+                when {
+                    caps == null -> "연결 없음"
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "와이파이"
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "모바일 데이터"
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+                    else -> "기타"
+                }
+            } catch (e: Exception) { "?" }
+            val text = "앱 v$v · 안드로이드 ${android.os.Build.VERSION.RELEASE} · $net\n" +
+                    "테스트 지역: ${region.sido} ${region.sgg} ${region.dong}\n\n$report\n" +
+                    "마지막 검색 메시지: ${SearchSession.lastLog.ifEmpty { "없음" }}"
+            main.post {
+                dlg.dismiss()
+                AlertDialog.Builder(this).setTitle("연결 진단 결과").setMessage(text)
+                    .setPositiveButton("복사") { _, _ ->
+                        val cb = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        cb.setPrimaryClip(android.content.ClipData.newPlainText("진단", text))
+                        toast("복사했어요. 채팅에 붙여 넣어 주세요.")
+                    }
+                    .setNegativeButton("닫기", null).show()
+            }
+        }.start()
+    }
 }
 
 fun priceText(p: Long?): String = when (p) {

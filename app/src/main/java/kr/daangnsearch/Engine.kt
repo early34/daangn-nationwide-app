@@ -131,6 +131,33 @@ class DaangnClient {
         open("$BASE/kr/api/v1/regions/search-region", "POST", """{"regionId":$id}""")
     }
 
+    /** 연결 진단: 각 단계의 결과를 사람이 읽을 수 있는 글로 돌려줘요 */
+    fun diagnose(regionId: Int, keyword: String): String {
+        val sb = StringBuilder()
+        fun step(name: String, f: () -> String) {
+            val t0 = System.currentTimeMillis()
+            val r = try { f() } catch (e: Exception) { "실패: ${e.javaClass.simpleName} ${e.message}" }
+            sb.append("· $name: $r (${System.currentTimeMillis() - t0}ms)\n")
+        }
+        step("당근 홈 접속") { val (c, t) = open("$BASE/kr/", accept = "text/html"); warmed = true; "HTTP $c, ${t.length}자" }
+        step("세션 쿠키") { synchronized(cookies) { if (cookies.isEmpty()) "없음" else cookies.keys.joinToString(",") } }
+        step("지역 변경") { val (c, t) = open("$BASE/kr/api/v1/regions/search-region", "POST", """{"regionId":$regionId}"""); "HTTP $c ${t.take(60)}" }
+        step("검색 '$keyword'") {
+            val q = URLEncoder.encode(keyword, "UTF-8")
+            val r = URLEncoder.encode(DATA_ROUTE, "UTF-8")
+            val (c, t) = open("$BASE/kr/search/buy-sell/?q=$q&_data=$r")
+            if (t.isBlank()) "HTTP $c, 빈 응답" else try {
+                val j = JSONObject(t)
+                val a = j.optJSONArray("buySellArticles")
+                var local = 0
+                if (a != null) for (i in 0 until a.length()) if (a.optJSONObject(i)?.optBoolean("isInstantBuyAvailable") == false) local++
+                "HTTP $c, 결과 ${a?.length() ?: 0}건 (동네 $local), 광고 ${j.optJSONArray("productAds")?.length() ?: 0}개, " +
+                        "검색 지역 ${j.optJSONObject("searchRegion")?.optString("fullName") ?: "?"}"
+            } catch (e: Exception) { "HTTP $c, JSON 아님: ${t.take(120).replace("\n", " ")}" }
+        }
+        return sb.toString()
+    }
+
     fun search(keyword: String): JSONObject {
         val q = URLEncoder.encode(keyword, "UTF-8")
         val r = URLEncoder.encode(DATA_ROUTE, "UTF-8")
