@@ -48,7 +48,7 @@ object SearchSession {
 
     // ---------------------------------------------------------------- 속도 기억
     fun secPerRegion(interval: Long = intervalMs): Double {
-        val overhead = app.getSharedPreferences("settings", Context.MODE_PRIVATE).getFloat("overhead", 1.2f).toDouble()
+        val overhead = app.getSharedPreferences("settings", Context.MODE_PRIVATE).getFloat("overhead2", 1.2f).toDouble()
         return interval / 1000.0 + overhead.coerceIn(0.3, 20.0)
     }
 
@@ -56,9 +56,9 @@ object SearchSession {
         if (searched < 10) return
         val overhead = elapsedSec / searched - intervalMs / 1000.0
         val p = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
-        val old = p.getFloat("overhead", -1f)
+        val old = p.getFloat("overhead2", -1f)
         val v = if (old < 0) overhead else 0.6 * old + 0.4 * overhead
-        p.edit().putFloat("overhead", v.coerceIn(0.3, 20.0).toFloat()).apply()
+        p.edit().putFloat("overhead2", v.coerceIn(0.3, 20.0).toFloat()).apply()
     }
 
     // ---------------------------------------------------------------- 저장

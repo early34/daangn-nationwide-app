@@ -89,7 +89,7 @@ class MainActivity : AppCompatActivity(), SessionUi {
     private var titleOnly = true      // 검색어가 제목에 있는 것만 보기 (기본 켜짐)
     private var hiddenByTitle = 0
     private var exclude = ""
-    private var intervalMs = 3000L   // 지역 전환 최소 간격
+    private var intervalMs = 4000L   // 지역 전환 최소 간격
     private var smart = false
     private var sortMode = 0      // 0 최신순, 1 낮은 가격순, 2 높은 가격순
 
@@ -518,7 +518,7 @@ class MainActivity : AppCompatActivity(), SessionUi {
         val etEx = EditText(this).apply { hint = "제외어 (쉼표로 구분, 예: 케이스,충전기)"; setText(exclude) }
         val tvAdv = TextView(this).apply { text = "\n고급 설정"; textSize = 13f }
         val cbSmart = CheckBox(this).apply { text = "전체 동네: 겹치는 동네 건너뛰기 (빠르지만 일부 누락)"; isChecked = smart }
-        val tvDelay = TextView(this).apply { text = "지역 전환 간격 (초, 2 이상 · 기본 3)"; textSize = 12f }
+        val tvDelay = TextView(this).apply { text = "지역 전환 간격 (초, 2 이상 · 기본 4)"; textSize = 12f }
         val etDelay = EditText(this).apply {
             hint = "3"
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
@@ -549,13 +549,13 @@ class MainActivity : AppCompatActivity(), SessionUi {
                 onSaleOnly = cbSale.isChecked
                 includeInstant = cbInstant.isChecked
                 exclude = etEx.text.toString()
-                intervalMs = ((etDelay.text.toString().toDoubleOrNull() ?: 3.0).coerceIn(2.0, 30.0) * 1000).toLong()
+                intervalMs = ((etDelay.text.toString().toDoubleOrNull() ?: 4.0).coerceIn(2.0, 30.0) * 1000).toLong()
                 smart = cbSmart.isChecked
                 savePrefs(); updateEstimate(); refresh()
             }
             .setNeutralButton("초기화") { _, _ ->
                 minPrice = null; maxPrice = null; onSaleOnly = true; includeInstant = true
-                exclude = ""; intervalMs = 3000; smart = false
+                exclude = ""; intervalMs = 4000; smart = false
                 savePrefs(); updateEstimate(); refresh()
             }
             .setNegativeButton("취소", null)
@@ -568,7 +568,7 @@ class MainActivity : AppCompatActivity(), SessionUi {
         includeInstant = p.getBoolean("instant", true)
         titleOnly = p.getBoolean("titleOnly3", true)
         exclude = p.getString("exclude", "") ?: ""
-        intervalMs = p.getLong("interval3", 3000)
+        intervalMs = p.getLong("interval4", 4000)
         smart = p.getBoolean("smart3", false)
     }
 
@@ -576,7 +576,7 @@ class MainActivity : AppCompatActivity(), SessionUi {
         getSharedPreferences("settings", MODE_PRIVATE).edit()
             .putBoolean("onSale", onSaleOnly).putBoolean("instant", includeInstant)
             .putBoolean("titleOnly3", titleOnly).putString("exclude", exclude)
-            .putLong("interval3", intervalMs).putBoolean("smart3", smart).apply()
+            .putLong("interval4", intervalMs).putBoolean("smart3", smart).apply()
     }
 
     // ------------------------------------------------------------------ 저장

@@ -201,8 +201,8 @@ class NationwideSearch(
     companion object {
         const val SPARSE = 100
         const val FEW = 5
-        const val COOLDOWN_MS = 20_000L
-        const val MAX_RETRY = 4
+        const val COOLDOWN_MS = 25_000L
+        const val MAX_RETRY = 5
     }
 
     private val groups = regions.groupBy { it.sido to it.sgg }.map { (k, g) ->
@@ -216,7 +216,7 @@ class NationwideSearch(
     val stopped = AtomicBoolean(false)
     @Volatile private var slow = 1.0
     private var lastSwitch = 0L
-    private var maxInstant = 0
+    private var maxTotal = 0
     private var goodStreak = 0
     private var failStreak = 0
 
@@ -252,21 +252,29 @@ class NationwideSearch(
                     arr.optJSONObject(i)?.let { items.add(parseArticle(it, region)) }
                 }
                 failStreak = 0
-                val instant = items.count { it.instant }
-                val limited = maxInstant >= 20 && instant < maxInstant * 0.6
-                if (!limited) {
-                    if (instant > maxInstant) maxInstant = instant
-                    if (++goodStreak >= 15 && slow > 1.0) { slow = maxOf(1.0, slow * 0.85); goodStreak = 0 }
-                    return items to true
+                // 당근이 속도를 제한하면 결과를 줄여서 줘요: 광고 0개 + 결과 약 53건.
+                // (정상 응답은 광고가 1개 이상이고, 보통 90~280건)
+                val total = items.size
+                val ads = data.optJSONArray("productAds")?.length() ?: 0
+                val looksLimited = ads == 0 && total in 40..60
+                val dropped = maxTotal >= 120 && total < maxTotal * 0.5
+                val limited = looksLimited || dropped
+                // 광고 없이 결과가 원래 적은 드문 검색어일 수도 있어서, 의심만 되는 경우엔 2번까지만 다시 해 봐요
+                val giveUp = attempt == MAX_RETRY || (looksLimited && !dropped && attempt >= 2)
+                if (!limited || giveUp) {
+                    if (!limited) {
+                        if (total > maxTotal) maxTotal = total
+                        if (++goodStreak >= 10 && slow > 1.0) { slow = maxOf(1.0, slow * 0.85); goodStreak = 0 }
+                    } else {
+                        listener.onLog("⚠ $label: 제한이 풀리지 않아 받은 만큼만 저장했어요")
+                    }
+                    return items to !limited
                 }
                 goodStreak = 0
                 slow = minOf(4.0, slow * 1.5)
-                if (attempt == MAX_RETRY) {
-                    listener.onLog("⚠ $label: 속도 제한이 계속돼서 일부만 받았어요")
-                    return items to false
-                }
-                listener.onLog("⏸ 당근이 잠시 속도를 제한 중이에요. ${COOLDOWN_MS / 1000}초 쉬었다가 $label 다시 검색해요")
-                sleepFor(COOLDOWN_MS)
+                val wait = COOLDOWN_MS + attempt * 10_000L
+                listener.onLog("⏸ 당근이 잠시 검색을 제한하고 있어요. ${wait / 1000}초 쉬었다가 $label 다시 검색해요 (${attempt + 1}번째)")
+                sleepFor(wait)
             } catch (e: Exception) {
                 failStreak++
                 slow = minOf(4.0, slow * 1.5)
